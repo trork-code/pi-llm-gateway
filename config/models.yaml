@@ -1,33 +1,17 @@
 # エイリアス → プロバイダー/モデル の対応表（非秘匿。自由にコミットしてよい）
-default_model: pi-default
+default_model: gpt-oss:120b
 
 models:
-  pi-default:
-    provider: anthropic
-    model: claude-sonnet-4-6
-  pi-fast:
+  gpt-oss:120b:
+    provider: ollamacloud
+  gpt-4.1-mini:
     provider: openai
     model: gpt-4.1-mini
-  pi-ollama:
-    provider: ollamacloud
-    model: gpt-oss:120b
-  pi-openrouter:
-    provider: openrouter
-    model: meta-llama/llama-3.3-70b-instruct
-  pi-groq:
-    provider: groq
-    model: llama-3.3-70b-versatile
-  pi-nvidia:
-    provider: nvidia
-    model: meta/llama-3.1-405b-instruct
 
 providers:
   openai:
     base_url: https://api.openai.com/v1
     api_key_env: OPENAI_API_KEY
-  anthropic:
-    base_url: https://api.anthropic.com/v1
-    api_key_env: ANTHROPIC_API_KEY
   ollamacloud:
     base_url: https://ollama.com/v1
     api_key_env: OLLAMA_API_KEY

@@ -109,7 +109,7 @@ AGE_IDENTITY_FILE=identity.txt BIND=127.0.0.1 PORT=18080 ./gateway
 curl http://127.0.0.1:18080/v1/chat/completions \
   -H "Authorization: Bearer <gatewayキー>" \
   -H "Content-Type: application/json" \
-  -d '{"model":"pi-ollama","messages":[{"role":"user","content":"こんにちは"}]}'
+  -d '{"model":"gpt-oss:120b","messages":[{"role":"user","content":"こんにちは"}]}'
 ```
 
 OpenAI SDKやPi側設定では `base_url: http://127.0.0.1:18080/v1` + `api_key: <gatewayキー>` を指定するだけ。
@@ -318,11 +318,11 @@ CI（.github/workflows/ci.yml）が gofmt / go vet / go build / go test を検�
 - [x] gatewayキー認証（auth）
 - [x] streaming対応（sse — OpenAI素通し）
 - [x] Anthropicアダプターのスタブ（現在は501を返す）
-- [ ] Anthropicアダプター実装（OpenAI⇄Anthropic変換。models.yaml書き換えだけで切り替えられるところまで）
-- [ ] 平文 `.env` キーを `secrets.yaml.age` に置き換え
+- [ ] Anthropicアダプター実装（OpenAI⇄Anthropic変換。models.yaml書き換えだけで切り替えられるところまで）※実装しない判断（2026-12）→ スタブ501のまま
+- [x] 平文 `.env` キーを `secrets.yaml.age` に置き換え
 - [x] 配布ウィザード `gateway init`（対話/非対話/メニュー・pi models.jsonマージ・ランチャ生成。検収: `scripts/local-init-e2e.sh`）
-- [ ] doctor / models / secrets rotate のCLI化（バッチ2）
-- [ ] ログイン常駐(3OS) + ドーマントモード + goreleaser（バッチ3）
+- [x] doctor / models / secrets rotate のCLI化（バッチ2）
+- [x] ログイン常駐(3OS) + ドーマントモード + goreleaser（バッチ3）
 
 ## 隠しサブコマンド（内部口・CI/スクリプト用）
 
