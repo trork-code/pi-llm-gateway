@@ -62,6 +62,145 @@ type Summary struct {
 // ErrAborted は対話中断(Ctrl+C含む)で正常に抜ける合図。
 var ErrAborted = errors.New("setup aborted (nothing further was changed)")
 
+// runSetupSkipModel はモデル登録を省いたセットアップ(Options.SkipModel)。
+// runtime dir + identity + secrets(providerキー+gatewayキー) + config/providers + ランチャ +
+// setup.json までを通常経路と同一構成で用意し、models エントリだけ空で残す。
+// モデルは後から menu 1 / 非対話 init(--provider --api-key --yes)で追加できる。
+func runSetupSkipModel(app Options, paths setup.Paths, dir string, prov Provider, stdout io.Writer) (*Summary, error) {
+	if app.Startup == "" {
+		app.Startup = "manual"
+	}
+	if app.Startup != "manual" && app.Startup != "resident" {
+		return nil, fmt.Errorf("startup は manual|resident (現在: %q)", app.Startup)
+	}
+	if app.Startup == "resident" && app.AutoInstall {
+		if res, err := ops.AutostartInstall(paths, ops.AutostartOptions{}); err != nil {
+			if !app.Quiet {
+				fmt.Fprintf(stdout, "note: autostart install failed (%v). Run `gateway autostart install` later.\n", err)
+			}
+		} else if !app.Quiet {
+			fmt.Fprintf(stdout, "note: autostart registered — %s (%s)\n", res.Kind, res.Target)
+			for _, n := range res.Notes {
+				fmt.Fprintln(stdout, "note: "+n)
+			}
+		}
+	}
+	if app.Port == "" {
+		app.Port = "18080"
+	}
+	if app.Bind == "" {
+		app.Bind = "127.0.0.1"
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "config"), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "secrets"), 0o700); err != nil {
+		return nil, err
+	}
+	if note, err := setup.SelfCopy(paths); err != nil {
+		return nil, err
+	} else if note != "" && !app.Quiet {
+		fmt.Fprintln(stdout, "note: "+note)
+	}
+	recipients, err := ensureIdentity(paths)
+	if err != nil {
+		return nil, err
+	}
+	sec, _, err := loadOrCreateSecrets(paths)
+	if err != nil {
+		return nil, err
+	}
+	// キー: --api-key 指定時のみ差し替え。省略時は保存済みキーの流用(失敗はfail-closed)
+	apiKey := ""
+	if app.APIKeySpec == "" {
+		if k := sec.APIKeys[app.Provider]; k != "" {
+			apiKey = k
+			if !app.Quiet {
+				fmt.Fprintf(stdout, "note: reusing the stored %s key (fp %s). pass --api-key to replace it.\n", app.Provider, fp(apiKey))
+			}
+		} else {
+			return nil, errors.New("API key が未指定です(既存プロバイダーでも--api-keyを省略できるのはキー保存済みのときだけです)")
+		}
+	} else {
+		apiKey, err = ResolveAPIKeySource(app.APIKeySpec, app.Stdin)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if keys := sec.AllGatewayKeys(); len(keys) == 0 {
+		gwKey, err := GenerateGatewayKey()
+		if err != nil {
+			return nil, err
+		}
+		sec.GatewayKeys = appendUnique(sec.GatewayKeys, gwKey)
+	}
+	if sec.APIKeys == nil {
+		sec.APIKeys = map[string]string{}
+	}
+	sec.APIKeys[app.Provider] = apiKey
+	if err := secrets.Save(paths.Secrets, sec, recipients); err != nil {
+		return nil, fmt.Errorf("secretsの暗号化に失敗: %w", err)
+	}
+	// config: 未存在なら初期生成(models空・default_model無し)。存在する場合は
+	// providers セクションだけ更新(models は壊さない)
+	if _, err := os.Stat(paths.Config); errors.Is(err, os.ErrNotExist) {
+		if err := ops.WriteInitialConfig(paths.Config,
+			[]ops.ProviderSpec{{ID: app.Provider, BaseURL: prov.BaseURL}}, nil); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	} else if err := ops.UpsertProvider(paths.Config, app.Provider, prov.BaseURL); err != nil {
+		return nil, err
+	}
+	// ランチャ + setup.json
+	if err := setup.WriteLauncher(paths, setup.LauncherInput{
+		Port: app.Port, Bind: app.Bind, Log: paths.Log,
+		IdentityMode: "file",
+	}); err != nil {
+		return nil, err
+	}
+	cfgProviders, _ := configProviders(paths.Config)
+	st := &setup.State{
+		Startup: app.Startup, IdentityMode: "file",
+		Port: atoi(app.Port), Bind: app.Bind,
+		Providers: cfgProviders, Aliases: configAliases(paths.Config),
+		PiRegistered: piRegistered(paths),
+	}
+	if prev, err := setup.LoadState(paths); err == nil && prev != nil {
+		st.CreatedAt = prev.CreatedAt
+		st.Version = prev.Version
+		if prev.PiRegistered {
+			st.PiRegistered = true
+		}
+	}
+	if err := setup.SaveState(paths, st); err != nil {
+		return nil, err
+	}
+	verified := verifyUpstream(prov, apiKey, stdout, app.Quiet)
+	if !app.Quiet {
+		fmt.Fprintln(stdout, "note: no model registered (skip). Add one later: run `gateway` (menu 1), or `gateway init --provider "+app.Provider+" --model <model> --api-key <src> --yes`.")
+	}
+	sum := &Summary{
+		RuntimeDir: dir, Provider: app.Provider,
+		Model: "", Alias: "",
+		BaseURL: fmt.Sprintf("http://127.0.0.1:%s/v1", app.Port),
+		Port:    app.Port, Startup: app.Startup,
+		IdentityMode: "file", PiRegistered: st.PiRegistered,
+		GatewayKeyFP: fp(sec.AllGatewayKeys()[0]),
+		ProviderFP:   fp(apiKey),
+		Verified:     verified,
+	}
+	if app.PrintJSON {
+		out, err := json.MarshalIndent(sum, "", "  ")
+		if err != nil {
+			return sum, err
+		}
+		fmt.Fprintln(stdout, string(out))
+	}
+	return sum, nil
+}
+
 // RunSetup はセットアップ本体。対話/非対話は事前に Options を組み立てて呼ぶ。
 func RunSetup(app Options, stdout io.Writer) (*Summary, error) {
 	if stdout == nil {
