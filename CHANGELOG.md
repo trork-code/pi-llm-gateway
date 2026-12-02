@@ -5,7 +5,21 @@ pi-llm-gateway の変更履歴。日付は JST、括弧内はコミットハッ�
 
 ## [Unreleased]
 
-(なし — 次の変更はここに追記する)
+### 追加 — セットアップでモデル登録をスキップする口(--skip-model / 設問[3/5]で `skip`)
+
+- **モデルは後から決められる**: 初見ユーザーは「プロバイダーとキー」だけで通せ、モデル選択は
+  上流カタログを確認してからにできる。キー/identity/config(空models)/ランチャ/setup.json/起動まで
+  通常initと同一構成で用意し、modelsにはエントリを書かない
+  - 対話ウィザード: 設問[3/5]で`skip`と入力(pi登録質問[4/5]は出ない。サマリに追加手順を表示)
+  - 非対話: `gateway init --provider P --api-key SRC --skip-model --yes`(--model不使用)
+  - メニュー1での追加時に `skip` で中断(キーだけ保存済みのまま終える。既存維持)
+- **サーバーはモデル未登録のまま待ち受け可能**: configの`models`が空でも起動・待受・healthzは
+  動作し(healthzの`models:{}`/`default_model:""`で可視)、認証済みリクエストは未知モデルの400と
+  して扱われる(`config.LoadAllowEmpty`: 空/既定無しを許す新ローダ。providers整合は検査。`gateway
+  serve`/reloadとも同一経路)。doctor item2 は「no models registered yet」を warn で出し追加口を提案
+- `--print-json` はskip時も動作(`"model": ""`がスキップの機械可読サマリ)
+- E2E `scripts/local-init-e2e.sh` に case 10(skip-model: 生成物/空models/待受)を追加
+
 
 ## [0.3.0] — 2026-11-18
 

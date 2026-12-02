@@ -333,10 +333,14 @@ func firstAlias(ms *yaml.Node) string {
 }
 
 // WriteInitialConfig は初期 config/models.yaml を生成する(コメント付き)。
+// specs が空の場合(ウィザードでモデル登録をスキップ)は models を空マッピングのまま
+// default_model も書かない。サーバーは validateConfigSkip が空を許すため起動できる。
 func WriteInitialConfig(path string, providers []ProviderSpec, specs []AliasSpec) error {
 	doc := newMappingDocument(
 		"# pi-llm-gateway config (非秘匿)。実キーは secrets/secrets.yaml.age で管理。\n" +
-			"# 左側のエイリアスが pi側(/model)から選べる id として列挙されます(GET /v1/models)。")
+			"# 左側のエイリアスが pi側(/model)から選べる id として列挙されます(GET /v1/models)。\n" +
+			"# モデルが未登録の間はサーバーは待ち受けのみ(/modelは空)。`gateway` メニュー1や\n" +
+			"# `gateway init --provider <p> --api-key <src> --yes` で追加できる。")
 	root := doc.Content[0]
 	if len(specs) > 0 {
 		ensureScalar(root, "default_model", specs[0].Alias)

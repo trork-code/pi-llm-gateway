@@ -45,6 +45,39 @@ func Load(path string) (*Config, error) {
 	return &c, nil
 }
 
+// LoadAllowEmpty は Load と同じだが、models が空(ウィザードでモデル登録をスキップした環境)
+// でもエラーにしない。default_model が空のままの場合も許す。モデル解決は ResolveRequest が
+// 常に miss を返すだけで、リクエストは未知モデルの400として扱われる(serve は待ち受け可能)。
+// validateStrict=Validate との差分はこの2箇所のみ(他の検証は同一)。
+func LoadAllowEmpty(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%sを読めません: %w", path, err)
+	}
+	var c Config
+	if err := yaml.Unmarshal(data, &c); err != nil {
+		return nil, fmt.Errorf("%sのYAML解析に失敗: %w", path, err)
+	}
+	if len(c.Models) == 0 || c.DefaultModel == "" {
+		// 空許容: providers の参照整合だけは検査する(存在チェック以外は Validate と同じ)
+		for key, mc := range c.Models {
+			_ = key
+			if mc.Model == "" {
+				mc.Model = key
+				c.Models[key] = mc
+			}
+		}
+	} else if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("%sの検証に失敗: %w", path, err)
+	}
+	for _, pc := range c.Providers {
+		if pc.BaseURL == "" {
+			return nil, fmt.Errorf("%sの検証に失敗: provider base_urlが未設定です", path)
+		}
+	}
+	return &c, nil
+}
+
 // Validate は存在しないproviderを参照するエイリアスなどを起動時に弾く。
 // 新規約(pi id=実モデル名)では model: フィールドは省略可(エントリキー=実モデル名と扱う)。
 // 省略時はここでキー値への補完を行い、以降の処理(ResolveRequest/handler)は

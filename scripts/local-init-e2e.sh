@@ -275,6 +275,38 @@ else
 fi
 contains "status: state token(未登録/登録済みどちらも可: 実機は登録済みの可能性もある)" "registered" "$WORK/astatus.txt"
 
+log "=== 10. skip-model(モデル登録をスキップしたセットアップ) ==="
+SKIP_RT="$WORK/home-skip/.pi-gateway"
+mkdir -p "$WORK/home-skip"
+"$GW" init --provider ollamacloud --api-key env:OLLAMA_API_KEY --skip-model --yes \
+  --runtime-dir "$SKIP_RT" --port "$port" --no-start >"$WORK/skip.out" 2>"$WORK/skip.err" \
+  && log "ok   init --skip-model --yes 成功" || fail "init --skip-model --yes 失敗"
+contains "skip: モデル未登録案内" "no model registered" "$WORK/skip.out"
+lacks "skip: configにモデルが無い" "gpt-oss" "$SKIP_RT/config/models.yaml"
+contains "skip: providerセクションは生成" "ollamacloud" "$SKIP_RT/config/models.yaml"
+contains "skip: setup.json生成" "providers" "$SKIP_RT/setup.json"
+# サマリJSON: model が空(--print-json)
+if "$GW" init --provider ollamacloud --api-key env:OLLAMA_API_KEY --skip-model --yes \
+    --runtime-dir "$SKIP_RT" --port "$port" --no-start --quiet --print-json 2>/dev/null |
+    grep -q '"model": ""'; then
+  log "ok   skip: print-jsonのmodelが空"
+else
+  fail "print-jsonのmodelが空でない"
+fi
+# 生成物から serve 起動 → モデル無しでも待ち受けが成立(healthzはdefault_model=""を返す)
+CONFIG_FILE="$SKIP_RT/config/models.yaml" SECRETS_FILE="$SKIP_RT/secrets/secrets.yaml.age" \
+  AGE_IDENTITY_FILE="$SKIP_RT/secrets/identity.txt" PORT="$port" \
+  "$SKIP_RT/bin/gateway" serve >"$WORK/skip-serve.log" 2>&1 &
+SERVE_PID=$!
+ok_up=""
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if curl -s --max-time 1 "$base/healthz" 2>/dev/null | grep -q '"models": {}'; then ok_up=1; break; fi
+  sleep 0.5
+done
+if [ -n "$ok_up" ]; then log "ok   skip: モデル未登録でもserveが待ち受け(models: {})"; else fail "skip: serveが起動しない"; fi
+kill "$SERVE_PID" 2>/dev/null || true
+wait "$SERVE_PID" 2>/dev/null || true
+
 printf '\n'
 if [ "$FAILS" -eq 0 ]; then
   log "ALL PASS — init非対話フロー検収OK"

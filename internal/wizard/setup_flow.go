@@ -28,6 +28,7 @@ type Options struct {
 	APIKeySpec        string // env:/file:-/値
 	Model             string
 	Alias             string
+	SkipModel         bool   // モデル登録をスキップ(キーとconfigの器だけ用意。後から menu 1 / init --yes で追加)
 	Pi                bool   // pi models.json に登録する
 	Startup           string // manual | resident(バッチ3)
 	Port              string
@@ -77,6 +78,11 @@ func RunSetup(app Options, stdout io.Writer) (*Summary, error) {
 	prov, ok := Look(app.Provider)
 	if !ok || prov.Disabled {
 		return nil, fmt.Errorf("未対応の provider %q (対応: %v)", app.Provider, EnabledIDs())
+	}
+	if app.SkipModel {
+		// モデル登録をスキップ: キーとconfig/providersの器だけ用意する。
+		// モデルは後から `gateway`(menu 1)や `gateway init --provider … --yes` で追加できる。
+		return runSetupSkipModel(app, paths, dir, prov, stdout)
 	}
 	if app.Model == "" {
 		app.Model = prov.Suggest

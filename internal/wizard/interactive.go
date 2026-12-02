@@ -47,14 +47,19 @@ func RunInteractive(app Options, stdin io.Reader, stdout io.Writer) (*Summary, b
 
 	// [3/5] model(pi id = 実モデル名の新規約。エイリアス質問は廃止)
 	fmt.Fprintln(stdout, "\n[3/5] The model id in pi is the model name itself.")
+	fmt.Fprintln(stdout, "  (type `skip` to set up keys/daemon only — add models later from the menu)")
 	model, ok := askModel(in, stdout, prov, "[3/5] Which model?")
 	if !ok {
 		return nil, false, ErrAborted
 	}
+	app.SkipModel = model == ""
 	app.Model, app.Alias = model, ""
 
-	// [4/5] pi登録
-	if !askYes(in, stdout, fmt.Sprintf("[4/5] Register the `gateway` provider in pi (%s)?", piModelsPath()), true) {
+	// [4/5] pi登録(モデル未登録なら案内のみ。pi idが無いので登録できるものがない)
+	if app.SkipModel {
+		app.Pi = false
+		fmt.Fprintln(stdout, "\n[4/5] skipped: pi registration needs at least one model (use menu 4 after adding one).")
+	} else if !askYes(in, stdout, fmt.Sprintf("[4/5] Register the `gateway` provider in pi (%s)?", piModelsPath()), true) {
 		app.Pi = false
 	} else {
 		app.Pi = true
@@ -84,13 +89,22 @@ func RunInteractive(app Options, stdin io.Reader, stdout io.Writer) (*Summary, b
 // (pi id=実モデル名。PR#1指摘)。
 func PrintSummary(sum *Summary, w io.Writer) {
 	fmt.Fprintln(w, "──────────────────────────────────────────────")
-	fmt.Fprintf(w, "Setup complete.\n  runtime dir : %s\n  provider    : %s (gateway key fp %s, encrypted)\n  model       : %s (pi /model id = the same model name)\n",
-		sum.RuntimeDir, sum.Provider, sum.GatewayKeyFP, sum.Model)
-	fmt.Fprintf(w, "  base url    : %s\n", sum.BaseURL)
-	if sum.PiRegistered {
-		fmt.Fprintf(w, "  pi          : registered (%d alias models written to models.json)\n", sum.PiModels)
+	fmt.Fprintln(w, "Setup complete.")
+	fmt.Fprintf(w, "  runtime dir : %s\n", sum.RuntimeDir)
+	fmt.Fprintf(w, "  provider    : %s (gateway key fp %s, encrypted)\n", sum.Provider, sum.GatewayKeyFP)
+	if sum.Model == "" {
+		fmt.Fprintln(w, "  model       : (skipped — no model registered yet)")
+		fmt.Fprintln(w, "  add later   : run `gateway` (menu 1) when you know which model to use")
 	} else {
-		fmt.Fprintln(w, "  pi          : skipped (register anytime with menu item 4)")
+		fmt.Fprintf(w, "  model       : %s (pi /model id = the same model name)\n", sum.Model)
+	}
+	fmt.Fprintf(w, "  base url    : %s\n", sum.BaseURL)
+	if sum.Model != "" {
+		if sum.PiRegistered {
+			fmt.Fprintf(w, "  pi          : registered (%d alias models written to models.json)\n", sum.PiModels)
+		} else {
+			fmt.Fprintln(w, "  pi          : skipped (register anytime with menu item 4)")
+		}
 	}
 	if sum.Startup == "resident" {
 		fmt.Fprintf(w, "  startup     : resident - login autostart runs `%s serve` (dormant: keys load on first request)\n", filepath.Join(sum.RuntimeDir, "bin", binName()))
@@ -99,7 +113,9 @@ func PrintSummary(sum *Summary, w io.Writer) {
 		fmt.Fprintf(w, "  startup     : manual - start when needed with `gateway serve` (or the legacy up.cmd/up.sh)\n")
 		fmt.Fprintln(w, "Gateway starts with: `gateway serve`, or up.cmd/up.sh in the runtime dir.")
 	}
-	fmt.Fprintln(w, "In pi: /model -> select the model. If pi was already open, reopen /model to reload models.json.")
+	if sum.Model != "" {
+		fmt.Fprintln(w, "In pi: /model -> select the model. If pi was already open, reopen /model to reload models.json.")
+	}
 }
 
 // binName はOS別の実行バイナリ名(gateway / gateway.exe)。
@@ -170,6 +186,8 @@ func askAPIKey(in *bufio.Reader, out io.Writer, prov Provider) (string, bool) {
 
 // askModel は実モデル名を1問だけ尋ねる(pi id = 実モデル名の新規約)。
 // header は呼び出し側の番号付き見出し(初回ウィザード [3/5]、メニュー [2/3] など)。
+// 戻り値が ""(空)になるのは skip 指定時のみ(ウィザードはモデル登録せずkeys/デーモンだけ
+// 整える。メニューは中断扱い)。既定値は提案モデル(prov.Suggest)。
 func askModel(in *bufio.Reader, out io.Writer, prov Provider, header string) (string, bool) {
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, header)
@@ -180,7 +198,11 @@ func askModel(in *bufio.Reader, out io.Writer, prov Provider, header string) (st
 	if !ok {
 		return "", false
 	}
-	return strings.TrimSpace(model), true
+	model = strings.TrimSpace(model)
+	if strings.EqualFold(model, "skip") {
+		return "", true // 明示skip(空Enterは既定値を採るため、skipは明示トークンのみ)
+	}
+	return model, true
 }
 
 // askStartup は[5/5] 起動方式の設問(バッチ3: resident推奨=OS登録でdormant常駐)。
@@ -518,8 +540,14 @@ func menuAddModel(paths setup.Paths, in *bufio.Reader, out io.Writer) error {
 	}
 
 	// [2/3] model(pi id = 実モデル名。エイリアス質問は廃止)
-	model, ok := askModel(in, out, prov, "[2/3] Which model?")
+	// `skip` 入力=中断(何も変えずメニューへ戻る)。初回ウィザードでモデル登録を飛ばした
+	// 環境が、キーだけ保存してモデルを後で決めるための出口でもある
+	model, ok := askModel(in, out, prov, "[2/3] Which model? (or `skip` to cancel)")
 	if !ok {
+		return ErrAborted
+	}
+	if model == "" {
+		fmt.Fprintln(out, "  cancelled — nothing was changed. (The provider key is already stored; pick a model anytime.)")
 		return ErrAborted
 	}
 	if err := validModelName(model); err != nil {

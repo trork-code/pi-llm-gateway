@@ -288,3 +288,118 @@ func TestRunSetup_Errors(t *testing.T) {
 		t.Fatalf("openaiは有効であるべき: %v", err)
 	}
 }
+
+// TestRunSetup_SkipModel は --skip-model: キー/identity/config(空models)/ランチャ/setup.json
+// を生成し、models にはエントリを書かない。既存環境の models は壊さない。
+func TestRunSetup_SkipModel(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WIZ_FLOW_KEY", "k")
+	t.Setenv("GATEWAY_PI_MODELS", filepath.Join(dir, "pi", "agent", "models.json"))
+	out := &strings.Builder{}
+	sum, err := RunSetup(Options{RuntimeDir: dir, Provider: "ollamacloud",
+		APIKeySpec: "env:WIZ_FLOW_KEY", SkipModel: true, Startup: "manual",
+		Port: "18099", Yes: true, Quiet: true, Stdin: strings.NewReader("")}, out)
+	if err != nil {
+		t.Fatalf("RunSetup(skip): %v", err)
+	}
+	if sum.Model != "" || sum.Alias != "" {
+		t.Fatalf("skip時のサマリはmodel/alias空: %+v", sum)
+	}
+	paths := setup.Layout(dir)
+	// 生成物は揃う(通常initと同等)
+	for _, p := range []string{paths.SetupJSON, paths.Config, paths.Identity, paths.Secrets, paths.Launcher, paths.Bin} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("生成物が無い: %s (%v)", p, err)
+		}
+	}
+	// config: models は空・provider は登録される
+	cfgPath := paths.Config
+	data, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(data), "gpt-oss") {
+		t.Fatalf("skipでもmodelsにモデルが書かれた: %s", data)
+	}
+	if !strings.Contains(string(data), "ollamacloud") {
+		t.Fatalf("provider登録が無い: %s", data)
+	}
+	// secrets: providerキー+gatewayキーが入って復号できる
+	idData, _ := os.ReadFile(paths.Identity)
+	sec, err := secrets.Load(secrets.LoadOptions{EncryptedPath: paths.Secrets,
+		Identity: strings.NewReader(strings.TrimSpace(string(idData)))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sec.APIKeys["ollamacloud"] != "k" {
+		t.Fatalf("providerキー不正: %v", sec.APIKeys)
+	}
+	if keys := sec.AllGatewayKeys(); len(keys) != 1 || !strings.HasPrefix(keys[0], "gk-") {
+		t.Fatalf("gatewayキー不正: %v", keys)
+	}
+	if !strings.HasPrefix(sum.GatewayKeyFP, "gk-") {
+		t.Fatalf("gatewayKeyFP不正: %q", sum.GatewayKeyFP)
+	}
+	// setup.json: default_model は空のまま
+	st, err := setup.LoadState(paths)
+	if err != nil || st == nil {
+		t.Fatal(err)
+	}
+	if st.DefaultModel != "" {
+		t.Fatalf("skip時にdefault_modelが設定された: %q", st.DefaultModel)
+	}
+	if len(st.Aliases) != 0 {
+		t.Fatalf("skip時にaliasesが設定された: %v", st.Aliases)
+	}
+
+	// 後から通常initでモデルを追加すると、gatewayキーとproviderキーは保全される
+	sum2, err := RunSetup(Options{RuntimeDir: dir, Provider: "ollamacloud",
+		APIKeySpec: "env:WIZ_FLOW_KEY", Model: "gpt-oss:120b", Pi: false,
+		Startup: "manual", Port: "18099", Yes: true, Quiet: true,
+		Stdin: strings.NewReader("")}, io.Discard)
+	if err != nil {
+		t.Fatalf("後からのモデル追加が失敗: %v", err)
+	}
+	if sum2.Model != "gpt-oss:120b" {
+		t.Fatalf("モデルが登録されていない: %+v", sum2)
+	}
+	sec2, err := secrets.Load(secrets.LoadOptions{EncryptedPath: paths.Secrets,
+		Identity: strings.NewReader(strings.TrimSpace(string(idData)))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys1, keys2 := sec.AllGatewayKeys(), sec2.AllGatewayKeys(); len(keys2) != 1 || keys1[0] != keys2[0] {
+		t.Fatalf("gatewayキーが流用されていない: %v -> %v", keys1, keys2)
+	}
+}
+
+// TestRunInteractive_SkipModel はモデル設問を空Enterした場合、pi登録質問を飛ばして
+// ウィザードが完走すること(サマリのmodelが空・pi models.json を書かない)。
+func TestRunInteractive_SkipModel(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WIZ_FLOW_KEY", "k")
+	piPath := filepath.Join(dir, "pi", "agent", "models.json")
+	t.Setenv("GATEWAY_PI_MODELS", piPath)
+	// 最初の質問「Start setup now?」→ y
+	// [1/5] provider: 1(ollamacloud)
+	// [2/5] API key: env:WIZ_FLOW_KEY
+	// [3/5] model: skip(明示トークン)
+	// [5/5] startup: 2(manual)
+	// 最後の「Start the gateway now?」には答えずEOF(startGatewayNow はcmd層の担当でここでは呼ばれない)
+	in := "y\n1\nenv:WIZ_FLOW_KEY\nskip\n2\n"
+	out := &strings.Builder{}
+	sum, _, err := RunInteractive(Options{RuntimeDir: dir, Yes: false,
+		Port: "18099", Stdin: strings.NewReader(in)}, strings.NewReader(in+"\n"), out)
+	if err != nil {
+		t.Fatalf("RunInteractive(skip): %v\n出力:\n%s", err, out)
+	}
+	if out.String() == "" || !strings.Contains(out.String(), "[3/5]") {
+		t.Fatalf("ウィザード設問が出ていない:\n%s", out)
+	}
+	if piReg := strings.Count(out.String(), "Register the `gateway` provider"); piReg != 0 {
+		t.Fatalf("skip時はpi登録質問を出さない:\n%s", out)
+	}
+	if sum.Model != "" {
+		t.Fatalf("skip時のサマリmodel: %+v", sum)
+	}
+	if data, err := os.ReadFile(piPath); err == nil && strings.Contains(string(data), "gateway") {
+		t.Fatalf("skip時にpi models.jsonが書かれた: %s", data)
+	}
+}

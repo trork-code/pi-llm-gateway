@@ -203,7 +203,7 @@ func startupLabel(s string) string {
 // --- 2. config/models.yaml ---------------------------------------------------
 
 func doctorConfig(paths setup.Paths, st *setup.State) Check {
-	cfg, err := config.Load(resolveConfigPath(paths))
+	cfg, err := config.LoadAllowEmpty(resolveConfigPath(paths))
 	if err != nil {
 		return Check{No: 2, Status: CheckFail, Label: "config/models.yaml",
 			Detail: err.Error(),
@@ -234,6 +234,12 @@ func doctorConfig(paths setup.Paths, st *setup.State) Check {
 			Detail: fmt.Sprintf("%d aliases parsed (default=%s), but setup.json lacks: %s",
 				len(aliases), cfg.DefaultModel, strings.Join(missing, ", ")),
 			Fix: "re-run `gateway` (updates setup.json bookkeeping)",
+		}
+	}
+	if len(aliases) == 0 {
+		return Check{No: 2, Status: CheckWarn, Label: "config/models.yaml",
+			Detail: "no models registered yet (setup skipped the model step)",
+			Fix:    "add one: menu item 1 (`gateway`), or `gateway init --provider <p> --api-key <src> --yes`",
 		}
 	}
 	if len(dups) > 0 {

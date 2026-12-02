@@ -73,6 +73,8 @@ pi-llm-gateway/
 gateway        # ウィザード: provider選択 → APIキー(新規プロバイダー時のみ) → モデル → pi登録 → 起動方式
                # → ~/.pi-gateway に config/secrets/identity/launcher/bin を一式生成
                # → pi側 models.json に gateway プロバイダーを追加(バックアップ付き)
+               # モデルだけ決めかねる場合: 設問[3/5]で `skip` と入れると
+               #   キー/デーモンだけ整えて完了(モデルは後からメニュー1や init --yes で追加)
 
 # pi側で /model → モデル名(実モデル名がそのままid)を選ぶだけ
 # モデル追加はメニュー1: 保存済みキーのプロバイダーなら キー再入力なし(キーはプロバイダー追加時のみ聞く)
@@ -84,6 +86,8 @@ gateway        # ウィザード: provider選択 → APIキー(新規プロバ�
 gateway init --provider ollamacloud --api-key env:OLLAMA_API_KEY \
   --model gpt-oss:120b --yes --print-json         # pi id = gpt-oss:120b (エイリアスなし)
 gateway init --provider ollamacloud --model glm-5.3-flash:cloud --yes  # キー保存済み→ --api-key省略可
+gateway init --provider ollamacloud --api-key env:OLLAMA_API_KEY --skip-model --yes
+                                                 # キー/デーモンだけ整える(モデル未登録で待受のみ。後から追加)
 ```
 
 - **pi id の規約(2026-11)**: pi側 `/model` のidは実モデル名そのもの(例 `gpt-oss:120b [gateway]`)。

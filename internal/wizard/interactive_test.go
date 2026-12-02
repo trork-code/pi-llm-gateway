@@ -3,6 +3,7 @@ package wizard
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,6 +92,25 @@ func newMenuEnv(t *testing.T) *menuEnv {
 	t.Setenv("GATEWAY_PI_MODELS", e.piPath)
 	t.Setenv("PORT", "")
 	return e
+}
+
+// TestMenuAddModel_SkipCancels はメニュー1で `skip` 入力が中断になる(何も書かない)。
+// 初回ウィザードの --skip-model 環境がキーだけ保存して後でモデルを決めるための出口。
+func TestMenuAddModel_SkipCancels(t *testing.T) {
+	e := newMenuEnv(t)
+	in := bufio.NewReader(strings.NewReader("1\nskip\n"))
+	var out strings.Builder
+	err := menuAddModel(e.paths, in, &out) // 1=provider ollamacloud → skip
+	if !errors.Is(err, ErrAborted) {
+		t.Fatalf("skipは中断(ErrAborted)であるべき: %v", err)
+	}
+	if out.String() == "" || !strings.Contains(out.String(), "cancelled") {
+		t.Fatalf("cancelled案内が無い:\n%s", out.String())
+	}
+	cfg := loadConfigOf(t, e.paths.Config)
+	if _, ok := cfg.Models["gpt-oss:menutest"]; ok {
+		t.Fatalf("skipでモデルが書かれた: %v", cfg.Models)
+	}
 }
 
 // TestMenuAddModel_ReusesStoredKey は既存プロバイダーへのモデル追加で

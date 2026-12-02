@@ -43,6 +43,7 @@ func initCmd(rest []string, stdout io.Writer) error {
 		APIKeySpec:        fl.apiKey,
 		Model:             fl.model,
 		Alias:             fl.alias,
+		SkipModel:         fl.skipModel,
 		Pi:                fl.pi == nil || *fl.pi,
 		Startup:           fl.startup,
 		Port:              fl.port,
@@ -149,6 +150,7 @@ type initFlags struct {
 	apiKey            string
 	model             string
 	alias             string
+	skipModel         bool
 	pi                *bool
 	startup           string
 	port              string
@@ -178,6 +180,8 @@ func parseInitFlags(rest []string, fl *initFlags) error {
 			fl.model = consumeValue(rest, &i, hasValue, value)
 		case "-alias", "--alias":
 			fl.alias = consumeValue(rest, &i, hasValue, value)
+		case "-skip-model", "--skip-model":
+			fl.skipModel = true
 		case "-startup", "--startup":
 			fl.startup = consumeValue(rest, &i, hasValue, value)
 		case "-port", "--port":
@@ -245,6 +249,7 @@ func printInitUsage(w io.Writer) {
 	fmt.Fprintf(w, "  --provider NAME       one of: %s\n", strings.Join(wizard.EnabledIDs(), " / "))
 	fmt.Fprint(w, `  --api-key SOURCE      value | env:NAME | file:PATH | - (stdin); optional for a provider with a stored key
   --model M             upstream model name (default: provider suggestion; used as the pi id)
+  --skip-model          set up keys/daemon only, register a model later (menu 1; --model unused)
   --alias A             (legacy) extra alias key; pi /model shows the model name as the id
   --pi / --no-pi        register into ~/.pi/agent/models.json (default: register)
   --startup MODE        manual (this release) | resident (login auto-start, later release)

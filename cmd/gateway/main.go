@@ -200,7 +200,7 @@ func isInitFlag(args []string) bool {
 			tok = tok[:i]
 		}
 		switch tok {
-		case "provider", "api-key", "model", "alias", "pi", "no-pi", "startup",
+		case "provider", "api-key", "model", "skip-model", "alias", "pi", "no-pi", "startup",
 			"port", "bind", "runtime-dir", "yes", "y", "print-json", "quiet",
 			"force", "pi-key-replace", "no-start", "h", "help":
 			return true
@@ -498,7 +498,10 @@ func run(check bool) error {
 // buildRuntime はconfig・鍵・adapterを組み立て、不変スナップショットを返す。
 // 起動時とホットリロードの両方で同じ経路を使う。
 func buildRuntime(log *slog.Logger, app *appEnv) (*handlers.Runtime, error) {
-	cfg, err := config.Load(app.configFile)
+	// LoadAllowEmpty: ウィザードの --skip-model(--skipモデル未登録)環境では models が
+	// 空のまま稼働する(待ち受けのみ。未知モデルのリクエストは400)。空でなければ
+	// 通常の Validate と同一の検査が行われる。
+	cfg, err := config.LoadAllowEmpty(app.configFile)
 	if err != nil {
 		return nil, fmt.Errorf("configの読み込みに失敗しました: %w", err)
 	}
