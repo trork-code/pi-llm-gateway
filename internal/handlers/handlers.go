@@ -68,7 +68,13 @@ func (h *Handlers) current() *Runtime {
 }
 
 // Current は現在のRuntimeを返す(旧鍵のゼロ化など、main側の管理用)。
+// Runtimeが存在することを呼び出し側が保証している場合(非dormantでのbuild直後など)のみ使う。
 func (h *Handlers) Current() *Runtime { return h.current() }
+
+// Load は nil セーフなRuntime取得。ドーマントCOLD(Runtime未初期化/idle-zero済み)では
+// nil を返す。reload・シグナル停止など「COLでも呼ばれ得る」管理系経路はこちらを使う
+// (監査H1: COLD時に Current() が panic してプロセスが落ちる問題の解消)。
+func (h *Handlers) Load() *Runtime { return h.rt.Load() }
 
 // GatewayKeys は現在のgatewayキー一覧(authミドルウェア用)。
 func (h *Handlers) GatewayKeys() []string { return h.current().GatewayKeys }

@@ -356,7 +356,10 @@ func run(check bool) error {
 	}
 	r := chi.NewRouter()
 	r.Use(chimw.RequestID)
-	r.Use(chimw.RealIP)
+	// chimw.RealIP は使わない(監査H2): X-Real-IP等のクライアント偽装ヘッダーを
+	// 接続元として信用すると、レート制限(認証失敗のIP別カウンタ)がヘッダー差し替えで
+	// すり抜け、逆に他人のIPを名乗って締め出しもできる。gatewayはプロキシ越し運用を
+	// 前提としないため、レート制限のclientIPはTCP接続元(RemoteAddr)のみを見る。
 	r.Use(handlers.RequestLogger(log, auditChain))
 	r.Use(chimw.Recoverer)
 
@@ -366,13 +369,23 @@ func run(check bool) error {
 
 	var srv *http.Server // /admin/shutdownから参照する(7で初期化)
 
-	// 鍵とconfigの再読み込み(ホットリロード)。失敗時は旧状態を維持する
+	// 鍵とconfigの再読み込み(ホットリロード)。失敗時は旧状態を維持する。
+	// ドーマントCOLD時の呼び出し(READMEのSIGHUP等)は監査H1対応として安全化:
+	// gateがあれば gate.mu 経由で直列化し、COLDなら何もしない(次のwarmで新configを読む)。
 	reload := func() error {
+		if gate != nil {
+			gate.mu.Lock()
+			defer gate.mu.Unlock()
+			if gate.cold.Load() {
+				log.Info("dormant(COLD)のためreloadをスキップします(次のリクエストwarmで新configが読まれます)")
+				return nil
+			}
+		}
 		nrt, err := build()
 		if err != nil {
 			return err
 		}
-		old := h.Current()
+		old := h.Load()
 		h.SwapRuntime(nrt)
 		if old != nil && old.Secrets != nil {
 			old.Secrets.Zero() // 差し替えられた旧鍵の残存を最小化(ベストエフォート)
@@ -488,8 +501,9 @@ func run(check bool) error {
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return serveErr
 	}
-	// 停止後に鍵の残存を最小化(ベストエフォート。memguard.Purgeが保護メモリも掃除する)
-	if rt := h.Current(); rt.Secrets != nil {
+	// 停止後に鍵の残存を最小化(ベストエフォート。memguard.Purgeが保護メモリも掃除する)。
+	// ドーマントCOLD時はRuntimeがnilなので何も消すものが無い(監査H1: panic解消)。
+	if rt := h.Load(); rt != nil && rt.Secrets != nil {
 		rt.Secrets.Zero()
 	}
 	return nil

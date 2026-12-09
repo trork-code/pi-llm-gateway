@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"filippo.io/age"
@@ -33,10 +34,14 @@ type Secrets struct {
 	GatewayKeys        []string          `yaml:"gateway_keys,omitempty"` // 複数キー(将来のキーごとアクセス制御に向けた余地)
 	APIKeys            map[string]string `yaml:"api_keys,omitempty"`     // provider名 → 実APIキー
 	IdentityRecipients []string          `yaml:"-"`                      // 使用中identityの公開鍵(ログ・検証用。非秘匿。Loadが設定する)
+
+	zeroLk sync.Mutex // Zero中のフィールド書換と読み出し(AllGatewayKeys等)の同期(監査M2)
 }
 
 // AllGatewayKeys は単一/複数の両形式を吸収して有効なgatewayキー一覧を返す。
 func (s *Secrets) AllGatewayKeys() []string {
+	s.zeroLk.Lock()
+	defer s.zeroLk.Unlock()
 	keys := make([]string, 0, len(s.GatewayKeys)+1)
 	if s.GatewayKey != "" {
 		keys = append(keys, s.GatewayKey)
@@ -47,7 +52,11 @@ func (s *Secrets) AllGatewayKeys() []string {
 // Zero は保持している鍵のゼロ化を試みる(ベストエフォート)。
 // 注: Goの文字列はイミュータブルでGCがコピーを持ち回るため完全な消去は不可能。
 // 長命な参照を早く切って、メモリダンプ・検査時に鍵が見える期間を短くする効果を狙う。
+// zeroLk は Zero のフィールド書換を、AllGatewayKeys 等の並行読み出しと同期する
+// (監査M2: idle-zero goroutine と healthz/テストの読み出しで data race が検出されていた)。
 func (s *Secrets) Zero() {
+	s.zeroLk.Lock()
+	defer s.zeroLk.Unlock()
 	s.Version = 0
 	s.GatewayKey = ""
 	for i := range s.GatewayKeys {

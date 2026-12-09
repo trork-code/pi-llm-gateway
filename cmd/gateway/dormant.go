@@ -45,6 +45,11 @@ type dormantGate struct {
 	cold    atomic.Bool
 	stopped chan struct{}
 	once    sync.Once
+
+	// zeroWait は最後の Secrets.Zero() 完了を待つ口(監査Step0: テストのtime.Sleep依存解消)。
+	// Zero()がバックグラウンドで鍵を消すgoroutineを起こすたびに差し替え、閉じる。
+	zeroWait chan struct{}
+	zeroWmu  sync.Mutex
 }
 
 func newDormantGate(h *handlers.Handlers, build func() (*handlers.Runtime, error), log *slog.Logger, chain *audit.Chain, idle time.Duration) *dormantGate {
@@ -163,6 +168,10 @@ func (g *dormantGate) Zero() {
 	}
 	// in-flight完了を待ってから鍵を消す(§8: Zeroはin-flight完了後)。
 	// 完了待ちはgoroutineに任せる(新規リクエストはcoldのwarm側に流れるため旧Runtimeのin-flightは減るのみ)。
+	g.zeroWmu.Lock()
+	ch := make(chan struct{})
+	g.zeroWait = ch
+	g.zeroWmu.Unlock()
 	go func(old *handlers.Runtime) {
 		deadline := time.Now().Add(3 * time.Second)
 		for g.inflight.Load() > 0 && time.Now().Before(deadline) {
@@ -172,12 +181,30 @@ func (g *dormantGate) Zero() {
 			if g.log != nil {
 				g.log.Warn("dormant_zero: in-flightが完了せず鍵のゼロ化を断念しました(3s)")
 			}
+			close(ch)
 			return
 		}
 		if old != nil && old.Secrets != nil {
 			old.Secrets.Zero()
 		}
+		close(ch)
 	}(old)
+}
+
+// waitZero は直近の Zero バックグラウンド処理の完了を待つ(テスト用の決定的同期)。
+func (g *dormantGate) waitZero(timeout time.Duration) bool {
+	g.zeroWmu.Lock()
+	ch := g.zeroWait
+	g.zeroWmu.Unlock()
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // serveDormantOverride はserveフラグ(--dormant/--no-dormant)による上書き(design-batch3.md §3注記)。

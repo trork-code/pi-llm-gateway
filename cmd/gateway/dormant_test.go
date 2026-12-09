@@ -60,7 +60,10 @@ func TestDormantGate_WarmZeroLoop(t *testing.T) {
 	if !g.cold.Load() {
 		t.Fatal("Zero後はCOLDであるべき")
 	}
-	time.Sleep(50 * time.Millisecond) // in-flight待ちgoroutineの完了を待つ
+	// in-flight待ちgoroutineの完了を決定的に待つ(Step0: time.Sleep依存の解消)
+	if !g.waitZero(2 * time.Second) {
+		t.Fatal("Zeroのバックグラウンド処理が完了しなかった")
+	}
 	if k := cur.Secrets.AllGatewayKeys(); len(k) != 0 {
 		t.Fatalf("Zero後に鍵が残っている: %v", k)
 	}

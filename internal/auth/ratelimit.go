@@ -59,7 +59,8 @@ func (f *failureTracker) count(ip string) int {
 	return n
 }
 
-// clientIP はリクエスト元IPを取り出す(chi RealIPがRemoteAddrを書き換えるため、ここを参照)。
+// clientIP はリクエスト元IPを取り出す。TCP 接続元(RemoteAddr)のみを信用する
+// (監査H2: chi RealIP は廃止。X-Real-IP等の偽装可能ヘッダーは接続元として使わない)。
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

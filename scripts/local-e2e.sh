@@ -167,6 +167,19 @@ for _ in $(seq 1 50); do
 done
 ok "COLD起動でhealthzがdormant:true" "$DORMANT"
 
+# H1検証(a): COLDのままSIGHUPを送ってもクラッシュしない(panic: runtimeが未初期化です
+# が exit=2 で落ちていた問題の回帰)。SIGHUP受信後も待ち受けが続くこと。
+kill -HUP "$DGW_PID" 2>/dev/null || true
+sleep 0.5
+H="$(curl -s --max-time 2 "$DBASE/healthz" 2>/dev/null || true)"
+if [[ "$H" == *'"dormant": true'* ]]; then
+  ok "COLDへSIGHUPしてもpanicせず待受継続" yes
+else
+  ok "COLDへSIGHUPしてもpanicせず待受継続" no
+  log "      healthz=$H"
+  tail -3 "$WORK/dormant.log" 2>/dev/null || true
+fi
+
 C="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GW_KEY" --max-time 5 "$DBASE/v1/models" 2>/dev/null || true)"
 assert_eq "dormantからの初回リクエスト(warm含む)=200" "$C" "200"
 
@@ -179,10 +192,15 @@ else
   log "      healthz=$H"
 fi
 
+# H1検証(b): COLDでのSIGTERM停止が正常終了になる(exit 2 + panic が systemd で
+# 「失敗」表示になる問題の回帰)。0=正常終了。
+kill -TERM "$DGW_PID" 2>/dev/null || true
+RC=0
+wait "$DGW_PID" 2>/dev/null || RC=$?
+assert_eq "COLDでのSIGTERM停止は正常終了" "$RC" "0"
+
 kill "$DGW_PID" 2>/dev/null || true
 wait "$DGW_PID" 2>/dev/null || true
-
-# --- レート制限(最後: 成功IPも約1分ブロックされるため) ---
 RL="no"
 for i in $(seq 1 21); do
   C="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer wrong-key-$i" \
@@ -190,6 +208,14 @@ for i in $(seq 1 21); do
   if [[ "$C" == "429" ]]; then RL="yes"; fi
 done
 ok "総当たり21回で429(レート制限)" "$RL"
+
+# H2検証: 偽装ヘッダー(X-Real-IP等)を毎回変えても、このスクリプトの失敗は
+# 同一TCP接続元に計上されるため、直後に有効キーでも429のまま締め出される。
+# (逆にRealIPが復活していたら、ここは200 に戻ってしまう=検知できる)
+C="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GW_KEY" \
+  -H "X-Real-IP: 203.0.113.77" -H "X-Forwarded-For: 198.51.100.7" \
+  "$BASE/v1/models" 2>/dev/null || true)"
+assert_eq "偽装ヘッダーでも429は解除されない(H2)" "$C" "429"
 
 log "----------------------------------------"
 log "結果: PASS=$PASS FAIL=$FAIL"

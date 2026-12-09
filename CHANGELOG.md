@@ -5,6 +5,26 @@ pi-llm-gateway の変更履歴。日付は JST、括弧内はコミットハッ�
 
 ## [Unreleased]
 
+### 修正 — 監査対応 第1段(CI race+H1/H2、2026-12監査より)
+
+- **CI に `go test -race ./...` を追加**(監査Step0): ドーマント周りのdata raceは
+  `-race` 無しのCIでは検知できていなかった(M2が毎回再現していた)
+- **H1: ドーマントCOLD時の SIGHUP/SIGTERM で panic して落ちる問題を修正**:
+  `handlers.Load()`(nil安全なRuntime取得)を追加し、reload・停止後のZero・dormantGate.Zero
+  を nil-safe に統一。COLD時のreloadは gate.mx 経由で直列化し「何もせず次のwarmで新config」
+  とする(READMEのreload手順が常駐dormant環境でプロセスを撃っていた問題の解消)。
+  同停止は rc=0 で正常終了(systemd に「失敗」と映らなくなる)
+- **H2: 認証失敗レート制限が X-Real-IP 等の偽装ヘッダーですり抜ける問題を修正**:
+  `chimw.RealIP` を廃止し、レート制限のclientIPはTCP接続元(RemoteAddr)のみを信用する。
+  gatewayはプロキシ越し運用を前提としない(偽装での総当たり回避と他人IPでの締め出しの両方を塞ぐ)
+- **Step0: 不安定テストの解消**: dormantGate.Zero のバックグラウンド処理完了を
+  `waitZero()` で決定的に待てるようにし、`time.Sleep(50ms)` 依存のテストを置換
+- **M2(最小対応)**: `Secrets.Zero()` のフィールド書換を `zeroLk`(mutex)で読み出し
+  (`AllGatewayKeys`)と同期。`go test -race` が4回中4回失敗していた同レースを解消
+  (参照カウント等の本格再構築は次段[Runtime再構築]で実施)
+- E2E に回帰検証を追加: COLD時SIGHUPで待受継続、COLDでのSIGTERMはrc=0、
+  偽装ヘッダー(X-Real-IP/X-Forwarded-For)でもレート制限は解除されない
+
 ### 追加 — セットアップでモデル登録をスキップする口(--skip-model / 設問[3/5]で `skip`)
 
 - **モデルは後から決められる**: 初見ユーザーは「プロバイダーとキー」だけで通せ、モデル選択は
