@@ -3,17 +3,36 @@ package wizard
 import (
 	"encoding/json"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/trork-code/pi-llm-gateway/internal/config"
 	"github.com/trork-code/pi-llm-gateway/internal/ops"
 	"github.com/trork-code/pi-llm-gateway/internal/secrets"
 	"github.com/trork-code/pi-llm-gateway/internal/setup"
 )
+
+// TestMain はユニットテスト全体で上流カタログ取得をスタブに差し替える
+// (wizardの対話系テストが実ネットワークに触れないようにする。ListUpstreamModels
+// 自体の疎通テストは catalog_live タグ付きで別途手動実行)。
+func TestMain(m *testing.M) {
+	prev := listUpstreamImpl
+	listUpstreamImpl = func(baseURL, apiKey string, timeout time.Duration) ([]UpstreamModel, error) {
+		slog.Debug("catalog fetch stubbed in tests", "baseURL", baseURL)
+		return nil, errCatalogUnavailable
+	}
+	code := m.Run()
+	listUpstreamImpl = prev
+	os.Exit(code)
+}
+
+// errCatalogUnavailable はTestMainスタブが返すフォールバック引き金のエラー。
+var errCatalogUnavailable = errors.New("catalog unavailable (stub)")
 
 func TestResolveAPIKeySource(t *testing.T) {
 	if k, err := ResolveAPIKeySource("plain-key", nil); err != nil || k != "plain-key" {

@@ -48,7 +48,13 @@ func RunInteractive(app Options, stdin io.Reader, stdout io.Writer) (*Summary, b
 	// [3/5] model(pi id = 実モデル名の新規約。エイリアス質問は廃止)
 	fmt.Fprintln(stdout, "\n[3/5] The model id in pi is the model name itself.")
 	fmt.Fprintln(stdout, "  (type `skip` to set up keys/daemon only — add models later from the menu)")
-	model, ok := askModel(in, stdout, prov, "[3/5] Which model?")
+	// キー確定前でも一覧が取れるprovider(ollamacloud)は鍵無しで、それ以外は
+	// env:検知/入力済みキーの解決を試みてカタログを提示する(取れなければ手入力)
+	probeKey := ""
+	if spec, rerr := ResolveAPIKeySource(app.APIKeySpec, strings.NewReader("")); rerr == nil {
+		probeKey = spec
+	}
+	model, ok := askModel(in, stdout, prov, probeKey)
 	if !ok {
 		return nil, false, ErrAborted
 	}
@@ -188,12 +194,22 @@ func askAPIKey(in *bufio.Reader, out io.Writer, prov Provider) (string, bool) {
 // header は呼び出し側の番号付き見出し(初回ウィザード [3/5]、メニュー [2/3] など)。
 // 戻り値が ""(空)になるのは skip 指定時のみ(ウィザードはモデル登録せずkeys/デーモンだけ
 // 整える。メニューは中断扱い)。既定値は提案モデル(prov.Suggest)。
-func askModel(in *bufio.Reader, out io.Writer, prov Provider, header string) (string, bool) {
-	fmt.Fprintln(out, "")
-	fmt.Fprintln(out, header)
-	if prov.Note != "" {
-		fmt.Fprintf(out, "  note: %s\n", prov.Note)
+// 上流カタログが取得できた場合は候補(人気/無料/新着)を先に提示する(監査推奨UX)。
+// 取得できない場合(ネット不通・非200等)は静かに従来の手入力へフォールバックする。
+func askModel(in *bufio.Reader, out io.Writer, prov Provider, apiKey string) (string, bool) {
+	if apiKey != "" || prov.ID == "ollamacloud" { // ollamacloudは鍵無しで一覧が取れる
+		if m, ok := askModelCatalog(in, out, prov, apiKey); ok {
+			return m, true
+		}
+		fmt.Fprintln(out, "  (upstream catalog unavailable — type the model name manually)")
 	}
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, fmt.Sprintf("  Model [%s]: ", prov.Suggest))
+	return askModelPlain(in, out, prov)
+}
+
+// askModelPlain は従来の単発質問(既定=プロバイダーの提案値)。skipは明示トークンのみ。
+func askModelPlain(in *bufio.Reader, out io.Writer, prov Provider) (string, bool) {
 	model, ok := readLineDefault(in, out, fmt.Sprintf("  Model [%s]: ", prov.Suggest), prov.Suggest)
 	if !ok {
 		return "", false
@@ -203,6 +219,190 @@ func askModel(in *bufio.Reader, out io.Writer, prov Provider, header string) (st
 		return "", true // 明示skip(空Enterは既定値を採るため、skipは明示トークンのみ)
 	}
 	return model, true
+}
+
+// catalogMax は候補として並べる最大件数(多いプロバイダーは上位のみ+検索口で補う)。
+const catalogMax = 20
+
+// askModelCatalog は上流一覧から候補を提示して選ばせる。
+// 入力: 1-20 番号 / f(free: 無料モデルのみ, pricing対応provider) / s(検索) /
+// 手入力(そのままモデル名扱い) / skip(明示) / 空Enter=既定(Suggest)。
+// 一覧が取れない・空の場合は false を返す(呼び出し側がフォールバック)。
+func askModelCatalog(in *bufio.Reader, out io.Writer, prov Provider, apiKey string) (string, bool) {
+	impl := listUpstreamImpl
+	if impl == nil {
+		impl = ListUpstreamModels
+	}
+	models, err := impl(prov.BaseURL, apiKey, catalogFetchTimeout)
+	if err != nil {
+		return "", false
+	}
+	// 既定のSuggestが一覧に無い(古い提案)場合は冒頭に追加しておく
+	suggest := prov.Suggest
+	if suggest != "" {
+		found := false
+		for _, m := range models {
+			if m.ID == suggest {
+				found = true
+				break
+			}
+		}
+		if !found {
+			models = append([]UpstreamModel{{ID: suggest, Popular: true}}, models...)
+		}
+	}
+
+	hasFree := false
+	for _, m := range models {
+		if m.Free {
+			hasFree = true
+			break
+		}
+	}
+
+	fmt.Fprintln(out, "")
+	fmt.Fprintf(out, "  Available models on %s (%d shown):\n", prov.Title, min(len(models), catalogMax))
+	for i, m := range models {
+		if i >= catalogMax {
+			break
+		}
+		tag := ""
+		if hasFree && m.Free {
+			tag = "  [free]"
+		} else if m.Popular {
+			tag = "  [popular]"
+		}
+		fmt.Fprintf(out, "  %2d) %-40s%s\n", i+1, m.ID, tag)
+	}
+	fmt.Fprintln(out, "  pick a number, or: f=free only, p=popular only, s=search, or type the model name")
+	fmt.Fprintln(out, "  (Enter = default, skip = set up without a model)")
+
+	// 表示中の候補(番号の照合先)。直前の f/p/s 表示が優先され、なければ全体。
+	view := models
+	// 検索中も候補表示を回すための内側ループ。返すのは1回。
+	for {
+		line, ok := readLine(in, out, "> ")
+		if !ok {
+			return "", false
+		}
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "":
+			return suggest, true // 空Enter=既定
+		case strings.EqualFold(line, "skip"):
+			return "", true
+		case strings.EqualFold(line, "s"):
+			// 検索: 部分一致の先頭 catalogMax 件を再表示
+			fmt.Fprintf(out, "  search: ")
+			ql, _ := readLine(in, out, "")
+			ql = strings.ToLower(strings.TrimSpace(ql))
+			if ql != "" {
+				var hits []UpstreamModel
+				for _, m := range models {
+					if strings.Contains(strings.ToLower(m.ID), ql) {
+						hits = append(hits, m)
+					}
+				}
+				fmt.Fprintf(out, "  %d match(es):\n", len(hits))
+				for i, m := range hits {
+					if i >= catalogMax {
+						break
+					}
+					tag := ""
+					if hasFree && m.Free {
+						tag = "  [free]"
+					}
+					fmt.Fprintf(out, "  %2d) %-40s%s\n", i+1, m.ID, tag)
+				}
+				view = hits
+			} else {
+				view = models
+			}
+			continue
+		case strings.EqualFold(line, "f"):
+			if !hasFree {
+				fmt.Fprintln(out, "  (no free pricing info from this provider — listing all)")
+				continue
+			}
+			fmt.Fprintln(out, "  Free models:")
+			n := 0
+			for _, m := range models {
+				if !m.Free {
+					continue
+				}
+				n++
+				if n > catalogMax {
+					break
+				}
+				fmt.Fprintf(out, "  %2d) %s\n", n, m.ID)
+			}
+			view = freeOf(models)
+			continue
+		case strings.EqualFold(line, "p"):
+			fmt.Fprintln(out, "  Popular models:")
+			n := 0
+			pops := popularOf(models)
+			for _, m := range pops {
+				if n+1 > catalogMax {
+					break
+				}
+				n++
+				tag := ""
+				if hasFree && m.Free {
+					tag = "  [free]"
+				}
+				fmt.Fprintf(out, "  %2d) %-40s%s\n", n, m.ID, tag)
+			}
+			if n == 0 {
+				fmt.Fprintln(out, "  (popularity data unavailable for this provider)")
+			}
+			view = pops
+			continue
+		}
+		if v, ok := pickNumber(line, catalogMax); ok {
+			if v <= len(view) {
+				fmt.Fprintf(out, "  selected: %s\n", view[v-1].ID)
+				return view[v-1].ID, true
+			}
+			fmt.Fprintf(out, "  number out of range (1-%d)\n", len(view))
+			continue
+		}
+		// それ以外は手入力とみなす(上流検証は後の verifyUpstream が担う)
+		if !strings.Contains(line, ":") && !strings.Contains(line, "/") && !strings.Contains(line, ".") {
+			fmt.Fprintf(out, "  unknown choice (number / f / p / s / model name / skip)\n")
+			continue
+		}
+		return line, true
+	}
+}
+
+// freeOf / popularOf はフィルタ表示用の部分一覧(順序は入力のまま)。
+func freeOf(all []UpstreamModel) []UpstreamModel {
+	out := make([]UpstreamModel, 0, len(all))
+	for _, m := range all {
+		if m.Free {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func popularOf(all []UpstreamModel) []UpstreamModel {
+	out := make([]UpstreamModel, 0, len(all))
+	for _, m := range all {
+		if m.Popular {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// min は2整数の小さい方(ビルド対象Goのバージョン互換のため自前定義)。
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // askStartup は[5/5] 起動方式の設問(バッチ3: resident推奨=OS登録でdormant常駐)。
@@ -541,8 +741,15 @@ func menuAddModel(paths setup.Paths, in *bufio.Reader, out io.Writer) error {
 
 	// [2/3] model(pi id = 実モデル名。エイリアス質問は廃止)
 	// `skip` 入力=中断(何も変えずメニューへ戻る)。初回ウィザードでモデル登録を飛ばした
-	// 環境が、キーだけ保存してモデルを後で決めるための出口でもある
-	model, ok := askModel(in, out, prov, "[2/3] Which model? (or `skip` to cancel)")
+	// 環境が、キーだけ保存してモデルを後で決めるための出口でもある。
+	// apiKey が解決済み(保存済み含む)なら上流カタログを提示する
+	probeKey := apiKey
+	if probeKey == "" {
+		if k := sec.APIKeys[prov.ID]; k != "" {
+			probeKey = k
+		}
+	}
+	model, ok := askModel(in, out, prov, probeKey)
 	if !ok {
 		return ErrAborted
 	}
