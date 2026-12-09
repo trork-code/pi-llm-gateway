@@ -105,3 +105,22 @@ func TestMiddleware_SpoofedHeadersDoNotBypassRateLimit(t *testing.T) {
 		t.Fatalf("spoofed headers bypassed the limiter: status = %d, want 429", rec.Code)
 	}
 }
+
+// 監査L2回帰: トラッカーは追跡IP数の上限(maxTracks)を超えず、最古のエントリから
+// 追い出される(偽装IP総当たりで無限成長しない)。
+func TestFailureTracker_Capped(t *testing.T) {
+	tr := newFailureTracker(20, time.Minute)
+	for i := 0; i < maxTracks+500; i++ {
+		tr.record(fmt.Sprintf("198.51.100.%d", i%256) + "-" + strconv.Itoa(i))
+	}
+	tr.mu.Lock()
+	n := len(tr.failures)
+	tr.mu.Unlock()
+	if n > maxTracks {
+		t.Fatalf("trackerが上限を超えた: %d > %d", n, maxTracks)
+	}
+	// 追い出された最古のIPの記録は失われている(count=0)
+	if c := tr.count("198.51.100.0-0"); c != 0 {
+		t.Fatalf("最古エントリが残っている: count=%d", c)
+	}
+}

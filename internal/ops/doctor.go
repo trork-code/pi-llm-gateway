@@ -550,6 +550,13 @@ func doctorRunning(opts DoctorOptions, port string) (Check, bool) {
 	}
 	c.Detail = fmt.Sprintf("warm at %s — uptime %ds, %d aliases, default=%s",
 		url, hz.UptimeSeconds, len(hz.Models), hz.DefaultModel)
+	// 監査L9: healthzは認証なしでPID・provider割当を返す。BINDがloopback外のときは
+	// 情報露出の.warnとして可視化する(L1のadmin制限とは別枠)。
+	if bind := envOrStr("BIND", ""); bind != "" && bind != "127.0.0.1" && bind != "localhost" && bind != "::1" {
+		c.Status = CheckWarn
+		c.Detail += " — NOTE: /healthz is unauthenticated and reveals PID/model config; this server binds to a non-loopback address, so any LAN peer can query it"
+		c.Fix = "keep BIND=127.0.0.1 (default), or place a TLS/mTLS front (TLS_CERT/MTLS_CA) in front of the gateway"
+	}
 	return c, true
 }
 

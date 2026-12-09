@@ -365,3 +365,40 @@ func TestDoctorPrintOutput(t *testing.T) {
 		}
 	}
 }
+
+// 監査L9回帰: BINDがloopback外のとき、healthzの無認証情報出しについてdoctorがwarnする。
+func TestDoctorRunning_WarnsOnNonLoopbackBind(t *testing.T) {
+	// healthzサーバー(認証不要)を127.0.0.1に立て、BIND envを0.0.0.0と偽装する
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"ok","uptime_seconds":1,"default_model":"m","models":{"m":{"provider":"p","model":"m"}},"providers":["p"],"gateway_keys":1,"recipients":1}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	t.Setenv("BIND", "0.0.0.0")
+	t.Setenv("GATEWAY_ADDR", fmt.Sprintf("http://127.0.0.1:%d", port))
+	rep, err := Doctor(DoctorOptions{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c6 *Check
+	for i := range rep.Checks {
+		if strings.Contains(rep.Checks[i].Label, "gateway process") {
+			c6 = &rep.Checks[i]
+		}
+	}
+	if c6 == nil || c6.Status != CheckWarn || !strings.Contains(c6.Detail, "unauthenticated") {
+		if c6 == nil {
+			t.Fatal("check 6 (gateway process) が存在しない")
+		}
+		t.Fatalf("check6 = %s / %s, want warn with unauthenticated note", c6.Status, c6.Detail)
+	}
+}

@@ -40,18 +40,19 @@ func SetEgressAllowlist(hosts []string) error {
 
 // guardedHTTPClient はegress制御が有効ならガード付きTransportを持つクライアントを、
 // 無効なら既定のクライアントを返す。adapterの構築時に呼ばれる。
+// 無効なら素のTransportを持つクライアントを返す(いずれもタイムアウト付き: 監査L3)。
 func guardedHTTPClient() *http.Client {
 	egressMu.RLock()
 	defer egressMu.RUnlock()
 	if !egressEnabled {
-		return &http.Client{}
+		return &http.Client{Transport: upstreamTransport(nil)}
 	}
 	allow := make(map[string]struct{}, len(egressAllow))
 	for k, v := range egressAllow {
 		allow[k] = v
 	}
 	d := &guardedDialer{allow: allow}
-	return &http.Client{Transport: &http.Transport{DialContext: d.DialContext}}
+	return &http.Client{Transport: upstreamTransport(d.DialContext)}
 }
 
 // guardedDialer はダイヤル先のホストが許可リストに含まれるかを検証する。

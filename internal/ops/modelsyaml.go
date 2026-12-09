@@ -570,12 +570,17 @@ func PiInstall(opts PiInstallOptions) (PiInstallResult, error) {
 		"models":   piModelsArray(opts.Aliases),
 	}
 	provIf := models["providers"]
-	prov, ok := provIf.(map[string]any)
-	if !ok {
-		prov = map[string]any{}
+	switch pv := provIf.(type) {
+	case map[string]any:
+		pv["gateway"] = entry
+	case nil:
+		// providers セクション自体が無い場合のみ新設(監査L7: 壊れた型の黙示置換はしない)
+		prov := map[string]any{"gateway": entry}
 		models["providers"] = prov
+	default:
+		return PiInstallResult{}, fmt.Errorf(
+			"pi models.json の providers はオブジェクトである必要がありますが %T です(手動修復するか、バックアップから復元してください)", provIf)
 	}
-	prov["gateway"] = entry
 
 	out, err := json.MarshalIndent(models, "", "  ")
 	if err != nil {
@@ -672,8 +677,20 @@ func backupPiModels(path string) (string, error) {
 		}
 		return "", err
 	}
-	ts := time.Now().Format("20060102-150405")
+	// 監査L7: 秒解像度(ms含む)では粒度以内の2回書き込みで衝突し元ファイルが
+	// 失われるため、衝突時に -2, -3... のカウンタを付けて別名にする。
+	// pruneBackups の「名前順=時系列順」はタイムスタンプ形式が先頭共通のため維持される。
+	ts := time.Now().Format("20060102-150405.000")
 	bak := path + ".bak-" + ts
+	if _, statErr := os.Stat(bak); statErr == nil {
+		for n := 2; n < 100; n++ {
+			cand := fmt.Sprintf("%s-%d", bak, n)
+			if _, err := os.Stat(cand); os.IsNotExist(err) {
+				bak = cand
+				break
+			}
+		}
+	}
 	mode := os.FileMode(0o600)
 	if fi, statErr := os.Stat(path); statErr == nil {
 		mode = fi.Mode().Perm()

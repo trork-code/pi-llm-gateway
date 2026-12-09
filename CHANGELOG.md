@@ -5,6 +5,34 @@ pi-llm-gateway の変更履歴。日付は JST、括弧内はコミットハッ�
 
 ## [Unreleased]
 
+### 修正 — 監査対応 第4段(Low: L1-L4・L7-L9、2026-12監査より / L5・L6は第2段で解消済み)
+
+- **L1: 管理エンドポイントをlocalhost限定**(`cmd/gateway`): `/admin/reload` と
+  `/admin/shutdown` はTCP接続元がループバック(127.0.0.1/::1)の場合のみ受け付ける。
+  gatewayキーを持つLAN上のクライアントがサーバーを停止・再読込できない(403を返す)。
+  gatewayはローカルサーバー前提のため、通常の`gateway down`/`keys -reload`運用に影響なし
+- **L2: 認証失敗トラッカーの上限**(`internal/auth`): 追跡IP数を4096に上限化(超過時は
+  最古の記録を追い出す)、512件ごとに期限切れIPを一括掃除。偽装IP総当たりでメモリ・CPUが
+  無限に増加しない
+- **L3: 上流とサーバーにタイムアウト導入**(`internal/providers` + `cmd/gateway`):
+  上流はdial 10s/TLSハンドシェイク10s/応答ヘッダ30s/アイドル接続90s。サーバーは
+  IdleTimeout 120s。**ReadTimeout/WriteTimeout/応答全体Timeoutは意図的に設定しない**
+  (LLMの長時間streamを切断しないため。ボディはmaxBodyBytes、書込みはクライアント切断で保護)
+- **L4: 32MiB超の非stream応答を502に**(`internal/providers`): これまでは静かに切り詰めて
+  無効なJSONを200で返していた。切り詰めはエラーとし、OpenAI互換の502を返す
+- **L7: バックアップの衝突耐性と型検査**(`internal/ops`): models.jsonのバックアップ名は
+  ミリ秒解像度+衝突時のカウンタ接尾辞(同一秒の2回書き込みで元ファイルを失わない)。
+  `providers` が配列等の非オブジェクトの場合、黙って `{}` に置換せずエラー(手動修復を促す)
+- **L8: `secrets rotate --no-backup`**(`internal/ops` + `cmd/gateway`): identity漏洩が
+  原因のローテーションでは、旧recipientで復号できる `.bak` の残置が目的に反するため作成
+  しない(`--no-backup`)。既存 `.bak` の手動削除も案内。検証失敗時の自動復元は行わない旨を明示
+- **L9: 情報露出の最小化とXMLエスケープ**(`internal/ops`): (a) doctor item6はBINDが
+  ループバック外の場合、`/healthz` の無認証情報出しについてwarnを追加(案内: TLS/mTLS)。
+  (b) WindowsタスクXMLのusernameをエスケープ(アカウント名に `&` `<` `>` を含めても壊れない)
+- テスト: L1ガード(ループバック通過/非ループバック403)、L2上限、L4切り詰め→エラー、
+  L7衝突耐性+非オブジェクト拒否、L9 XMLエスケープ+doctor警告 の回帰を追加
+- 全検証: `go test -race ./...` 成功、E2E 14/14、init E2E 63/63
+
 ### 修正 — 監査対応 第2段(Runtime生存期間の作り直し、2026-12監査より / M2・M3・L5・L6)
 
 - **参照カウント方式に再設計**(監査M2): `Runtime` に進行リクエストの参照数(`refs`)を持たせ、

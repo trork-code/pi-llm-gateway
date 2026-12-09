@@ -114,6 +114,20 @@ func (r *Registry) CloseAll() error {
 }
 
 // readAllLimit はrから最大limitバイト読み取る。
+// 上限を超えた応答はエラー(監査L4: 切り詰めて200で返さない)。
 func readAllLimit(r io.Reader, limit int64) ([]byte, error) {
-	return io.ReadAll(io.LimitReader(r, limit))
+	buf := make([]byte, limit+1)
+	n, err := io.ReadFull(io.LimitReader(r, limit+1), buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	if int64(n) > limit {
+		return nil, errTooLarge
+	}
+	out := make([]byte, n)
+	copy(out, buf)
+	return out, nil
 }
+
+// errTooLarge は上流応答が上限を超えた場合のエラー(監査L4: 502として返す)。
+var errTooLarge = errors.New("upstream response exceeds the size limit")

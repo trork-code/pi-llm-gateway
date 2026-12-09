@@ -113,7 +113,7 @@ func windowsTaskDef(bin, args, username, description string) string {
     </Exec>
   </Actions>
 </Task>
-`, escapeXMLText(description), username, username, escapeXMLText(bin), args)
+`, escapeXMLText(description), escapeXMLText(username), escapeXMLText(username), escapeXMLText(bin), args)
 }
 
 // escapeXMLText は要素テキスト用の最低限のエスケープ(bin/user名は通常不要だが防御)。

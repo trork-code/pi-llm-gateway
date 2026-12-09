@@ -5,6 +5,8 @@
 //
 //	gateway secrets rotate [-recipient <age1...>]... [recipient...]
 //	gateway secrets rotate --skip-verify <age1...>   (identity自体をローテーションする時のみ)
+//	gateway secrets rotate --no-backup              (旧recipientで読める.bakを残さない:
+//	  identity漏洩が原因のローテーションで使用。既存.bakの手動削除を案内する)
 //
 // recipient省略時: identityで復号できる環境なら現行identityの公開鍵へ再暗号化
 // (ファイル更新=鍵齢の更新)。SECRETS_DECRYPT_CMD経由など identity recipients が
@@ -46,6 +48,7 @@ func secretsCmd(rest []string, stdout io.Writer) error {
 func secretsRotateCmd(rest []string, stdout io.Writer) error {
 	var recipients []string
 	skipVerify := false
+	noBackup := false
 	for i := 0; i < len(rest); i++ {
 		tok := rest[i]
 		switch {
@@ -54,6 +57,8 @@ func secretsRotateCmd(rest []string, stdout io.Writer) error {
 			return nil
 		case tok == "-skip-verify" || tok == "--skip-verify":
 			skipVerify = true
+		case tok == "-no-backup" || tok == "--no-backup":
+			noBackup = true
 		case tok == "-recipient" || tok == "--recipient" || tok == "-r":
 			if i+1 >= len(rest) {
 				return fmt.Errorf("-recipient の値がありません")
@@ -92,6 +97,7 @@ func secretsRotateCmd(rest []string, stdout io.Writer) error {
 		Recipients: recipients,
 		Reload:     loader,
 		SkipVerify: skipVerify,
+		NoBackup:   noBackup,
 	})
 	if err != nil {
 		return err
@@ -106,8 +112,14 @@ func secretsRotateCmd(rest []string, stdout io.Writer) error {
 	} else if skipVerify {
 		fmt.Fprintln(stdout, "NOT verified (--skip-verify): decrypt manually with the NEW identity before restarting the gateway")
 	}
-	fmt.Fprintf(stdout, "backup: %s\n", res.BackupPath)
+	switch {
+	case res.BackupPath != "":
+		fmt.Fprintf(stdout, "backup: %s\n", res.BackupPath)
+	case noBackup:
+		fmt.Fprintln(stdout, "backup: none (--no-backup)")
+	}
 	fmt.Fprintln(stdout, "key age refreshed (doctor check 3 resets); key values and identity file are unchanged.")
+	fmt.Fprintln(stdout, "NOTE: --no-backup を付けた場合(漏洩が原因のローテーション時)、旧recipientで復号できる.bakが残りません。既存の .bak が残っているなら手動で削除してください: rm -f <secrets>.bak")
 	fmt.Fprintln(stdout, "No gateway restart needed — the wrapped contents stay identical.")
 	return nil
 }
@@ -122,6 +134,9 @@ declaring success (fail-closed: restores the old file on failure).
 flags:
   -recipient <age1...>  re-encryption recipient(s); repeatable (bash version parity)
   -skip-verify          only when rotating the identity itself (round-trip skipped)
+  -no-backup            do not write .bak (use when rotating because the identity was
+                        compromised: an old-recipient .bak defeats the purpose; any
+                        existing .bak must be deleted manually)
 
 With no recipients: re-encrypts for the current identity (refreshes the file
 age). With SECRETS_DECRYPT_CMD (no identity env) a recipient is required.

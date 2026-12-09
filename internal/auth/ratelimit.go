@@ -10,12 +10,22 @@ import (
 )
 
 // failureTracker はクライアントIPごとの認証失敗履歴。
+// 監査L2: エントリ数に上限(maxTracks)を設け、超過時は最古の記録を追い出す(LRU相当)。
+// さらに一定件数ごとの record で期限切れIPを全掃除する(タイマーを掛けない簡易実装:
+// 攻撃下のrecord自体が掃除を駆動する。非攻撃時はエントリ自体がほぼ無い)。
 type failureTracker struct {
 	mu       sync.Mutex
 	failures map[string][]time.Time
 	max      int
 	window   time.Duration
+	lastSeq  atomic.Int64 // record回数(掃除トリガの閾値判定用)
 }
+
+// maxTracks は追跡IP数の上限(監査L2: 無限成長の防止)。
+const maxTracks = 4096
+
+// sweepEveryRecords は全掃除を走らせるrecord間隔。
+const sweepEveryRecords = 512
 
 func newFailureTracker(max int, window time.Duration) *failureTracker {
 	return &failureTracker{failures: map[string][]time.Time{}, max: max, window: window}
@@ -35,8 +45,27 @@ func (f *failureTracker) record(ip string) {
 	}
 	keep = append(keep, now)
 	f.failures[ip] = keep
-	// マップの肥大化対策(攻撃元IPが大量にある場合)
-	if len(f.failures) > 10000 {
+	// 監査L2: エントリ数の上限。maxTracks超過時は最古の記録(最終記録が古い順)を追い出す
+	if len(f.failures) > maxTracks {
+		type entry struct {
+			ip     string
+			lastTs time.Time
+		}
+		entries := make([]entry, 0, len(f.failures))
+		for k, ts := range f.failures {
+			var last time.Time
+			if len(ts) > 0 {
+				last = ts[len(ts)-1]
+			}
+			entries = append(entries, entry{ip: k, lastTs: last})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].lastTs.Before(entries[j].lastTs) })
+		for _, e := range entries[:len(entries)-maxTracks] {
+			delete(f.failures, e.ip)
+		}
+	}
+	// 定期全掃除: sweepEveryRecords件ごとに期限切れのIPを一括削除(監査L2)
+	if seq := f.lastSeq.Add(1); seq%sweepEveryRecords == 0 {
 		for k, ts := range f.failures {
 			if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
 				delete(f.failures, k)

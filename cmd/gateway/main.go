@@ -407,29 +407,38 @@ func run(check bool) error {
 		authed.Post("/v1/chat/completions", h.ChatCompletions)
 		authed.Get("/v1/models", h.Models)
 
-		authed.Post("/admin/reload", func(w http.ResponseWriter, _ *http.Request) {
-			if err := reload(); err != nil {
-				apierr.Write(w, http.StatusInternalServerError, err.Error(), "api_error", "reload_failed")
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]string{"status": "reloaded"})
-		})
+		// 管理系(/admin/*)はループバック接続のみに許可する(監査L1)。
+		// gatewayキーだけで管理操作を許すとLAN公開時にクライアントがサーバーを
+		// 落とせる。gatewayはローカルサーバーを想定しているため、管理は同一マシンから
+		// のみ受け付ける(gateway down/keys -reloadも同一挙動: 非loopback BIND構成は
+		// doctorが警告する)。
+		adminGuard := adminLoopbackGuard(log)
+		authed.Group(func(admin chi.Router) {
+			admin.Use(adminGuard)
+			admin.Post("/admin/reload", func(w http.ResponseWriter, _ *http.Request) {
+				if err := reload(); err != nil {
+					apierr.Write(w, http.StatusInternalServerError, err.Error(), "api_error", "reload_failed")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{"status": "reloaded"})
+			})
 
-		// 安全停止: 稼働中リクエスト完了後に閉じる(graceful shutdown)。
-		// `gateway down` がこの経路を使う。
-		authed.Post("/admin/shutdown", func(w http.ResponseWriter, _ *http.Request) {
-			log.Info("admin/shutdownを受信しました: 稼働中リクエスト完了後に停止します")
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]string{"status": "shutting_down"})
-			if srv != nil {
-				go func() {
-					time.Sleep(300 * time.Millisecond) // レスポンス送信の完了を待つ
-					sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					defer cancel()
-					_ = srv.Shutdown(sctx)
-				}()
-			}
+			// 安全停止: 稼働中リクエスト完了後に閉じる(graceful shutdown)。
+			// `gateway down` がこの経路を使う。
+			admin.Post("/admin/shutdown", func(w http.ResponseWriter, _ *http.Request) {
+				log.Info("admin/shutdownを受信しました: 稼働中リクエスト完了後に停止します")
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{"status": "shutting_down"})
+				if srv != nil {
+					go func() {
+						time.Sleep(300 * time.Millisecond) // レスポンス送信の完了を待つ
+						sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						_ = srv.Shutdown(sctx)
+					}()
+				}
+			})
 		})
 	})
 
@@ -443,6 +452,9 @@ func run(check bool) error {
 		Addr:              net.JoinHostPort(bind, port),
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second, // keep-alive接続の掃当(監査L3)
+		// ReadTimeout/WriteTimeoutは意図的に設定しない(LLMのstream応答は長時間に及ぶ。
+		// ボディ読み込みはmaxBodyBytesで、書込みはクライアント切断で保護済み)。
 	}
 	if tlsCert != "" {
 		tlsCfg, err := buildTLSConfig(os.Getenv("MTLS_CA"))

@@ -220,3 +220,28 @@ func TestOpenAIAdapter_ChatStream_DoneProducesNoError(t *testing.T) {
 		}
 	}
 }
+
+// 監査L4回帰: 上限を超える非stream応答はエラーになる(切り詰めて200を返さない)。
+func TestOpenAIAdapter_Chat_TooLargeReportsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// maxUpstreamBody(32MiB)+1バイトを書く
+		buf := make([]byte, maxUpstreamBody+1)
+		for i := range buf {
+			buf[i] = 'x'
+		}
+		_, _ = w.Write(buf)
+	}))
+	defer srv.Close()
+
+	a := NewOpenAI(srv.URL, "k")
+	_, err := a.Chat(context.Background(), &ChatRequest{
+		Alias: "pi-fast", ResolvedModel: "m", RawBody: []byte(`{}`),
+	})
+	if err == nil {
+		t.Fatal("上限超応答がエラーになっていない(監査L4回帰)")
+	}
+	if !strings.Contains(err.Error(), "size limit") {
+		t.Fatalf("上限超のエラーでない: %v", err)
+	}
+}

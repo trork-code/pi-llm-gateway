@@ -38,6 +38,10 @@ type RotateOptions struct {
 	// SkipVerify はidentity自体のローテーション時のみtrue(現鍵では新しい
 	// ファイルを復号できないため検証を省略する=bash--skip-verifyと同一)。
 	SkipVerify bool
+	// NoBackup は .bak を作らない(identityが漏洩を原因としてローテーションされる
+	// 場合、旧recipientで復号できる.bakの残置は意味を失う。監査L8)。trueの場合は
+	// 失敗時の自動復元もできないため、保存は原子的書込みのみに頼る。
+	NoBackup bool
 }
 
 // RotateResult は実行結果。
@@ -73,20 +77,31 @@ func RotateSecrets(opts RotateOptions) (RotateResult, error) {
 		}
 	}
 
-	// 2. .bak退避(暗号化済みファイルなので残置安全。bash版と同一の単一.bak)
+	// 2. .bak退避(暗号化済みファイルなので通常は残置安全。bash版と同一の単一.bak)。
+	// 監査L8: NoBackup(identity漏洩を原因とするローテーション)時は作らない
+	// —旧recipientで復号できる.bakの残置は目的に反する。
 	orig, err := os.ReadFile(opts.Path)
 	if err != nil {
 		return RotateResult{}, fmt.Errorf("%sを読めません: %w", opts.Path, err)
 	}
-	bak := opts.Path + ".bak"
-	if err := os.WriteFile(bak, orig, 0o600); err != nil {
-		return RotateResult{}, fmt.Errorf("バックアップ作成に失敗(%s): %w", bak, err)
+	var bak string
+	if !opts.NoBackup {
+		bak = opts.Path + ".bak"
+		if err := os.WriteFile(bak, orig, 0o600); err != nil {
+			return RotateResult{}, fmt.Errorf("バックアップ作成に失敗(%s): %w", bak, err)
+		}
+	} else {
+		// 検証失敗時の復元素材としてメモリにだけ保持(ディスクに書かない)
+		defer func() { _ = orig }()
 	}
 
 	// 3. 再暗号化+原子的差し替え(secrets.Save: armor + 0600 temp → rename)
 	if err := secrets.Save(opts.Path, opts.Sec, recips); err != nil {
-		_ = restoreRotate(opts.Path, orig)
-		return RotateResult{}, fmt.Errorf("再暗号化に失敗したため旧ファイルに復元しました: %w", err)
+		if !opts.NoBackup {
+			_ = restoreRotate(opts.Path, orig)
+			return RotateResult{}, fmt.Errorf("再暗号化に失敗したため旧ファイルに復元しました: %w", err)
+		}
+		return RotateResult{}, fmt.Errorf("再暗号化に失敗しました(--no-backup のため自動復元なし。元データはメモリから失われています): %w", err)
 	}
 
 	// 4. ラウンドトリップ検証(同一入力で復可→内容一致) してから成功扱い

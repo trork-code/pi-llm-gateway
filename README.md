@@ -12,8 +12,8 @@ Piから見るとただの「OpenAI互換API」。実際には裏側で本物の
 |---|---|
 | `POST /v1/chat/completions` | リクエストを上流プロバイダーへ中継。streaming / 非streaming 両対応 |
 | `GET /v1/models` | `config/models.yaml` のエイリアス一覧をOpenAI互換形式で返す |
-| `POST /admin/reload` | 鍵とconfigを再読み込み（gatewayキー認証）。SIGHUPでも可。失敗時は旧状態維持 |
-| `POST /admin/shutdown` | 稼働中リクエスト完了後に安全停止（gatewayキー認証）。`gateway down` が使用 |
+| `POST /admin/reload` | 鍵とconfigを再読み込み（gatewayキー認証＋**localhost接続のみ**）。SIGHUPでも可。失敗時は旧状態維持 |
+| `POST /admin/shutdown` | 稼働中リクエスト完了後に安全停止（gatewayキー認証＋**localhost接続のみ**）。`gateway down` が使用 |
 | `GET /healthz` | 認証不要の稼働確認。uptime・モデル構成・鍵数を返す（鍵値は含まない） |
 
 - **認証** — `Authorization: Bearer <gatewayキー>` をチェック。不一致は401
@@ -365,6 +365,8 @@ fail>0 → 1、warn>0 → 0** のためスクリプトの健全性判定に使�
 gateway secrets rotate                    # 現行identityのrecipientへ再暗号化(検証付き)
 gateway secrets rotate age1xxxx age1yyyy  # recipient付け替え(複数可)
 gateway secrets rotate --skip-verify age1xxxx   # identity自体をローテーションする時のみ
+gateway secrets rotate --no-backup              # .bakを作らない(identity漏洩が原因の
+                                                # ローテーション時。既存.bakの削除も案内)
 ```
 
 置き換え前に `.bak` に退避し、保存後に復号ラウンドトリップ検証。失敗したら旧ファイルに復元する
