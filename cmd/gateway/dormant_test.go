@@ -233,3 +233,121 @@ func TestDormantGate_ZeroTwiceFromCold(t *testing.T) {
 		t.Fatal("Zero後はCOLD維持")
 	}
 }
+
+// 監査M2/M3ストレス: Warm/Zero/reload(chat含む)を高負荷で交差させ、
+// (a) -race が立たない (b) 各世代のRuntimeは必ず破棄される(バッファ積増しなし)
+// (c) 完了後もgateは健全(次のWarmが1回で成功)であることを検証する。
+func TestDormantGate_LifecycleStress(t *testing.T) {
+	builds := atomic.Int64{}
+	closes := atomic.Int64{}
+	g, h := testGate(t, func() (*handlers.Runtime, error) {
+		builds.Add(1)
+		rt := testRuntime(t)
+		// 破棄カウントを取るためregistryに数え上げるスタブを入れる
+		reg := providers.NewRegistry()
+		reg.Register(&countingAdapter{key: "gk-stress"})
+		rt.Registry = reg
+		return rt, nil
+	}, 0)
+	_ = h
+	// buildが作るregistryのadapterにcloseを記録させる(buildsと同じ数だけ閉じるはず)
+	g.build = func() (*handlers.Runtime, error) {
+		builds.Add(1)
+		reg := providers.NewRegistry()
+		reg.Register(&countingAdapter{key: "gk-stress", onClose: func() { closes.Add(1) }})
+		return &handlers.Runtime{Secrets: &secrets.Secrets{Version: 1, GatewayKey: "gk-stress"},
+			Registry: reg, GatewayKeys: []string{"gk-stress"}}, nil
+	}
+
+	const rounds = 60
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	// chat相当(gatewayKeysの参照)を並行で撃つ
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = len(h.GatewayKeys())
+				time.Sleep(time.Millisecond)
+			}
+		}()
+	}
+	// Warm/Zeroの交互を1本で回す
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < rounds; i++ {
+			if err := g.Warm(); err != nil {
+				t.Errorf("Warm[%d]: %v", i, err)
+				return
+			}
+			g.Zero()
+		}
+	}()
+	// reload相当(SwapRuntime直叩き)を乱発
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < rounds; i++ {
+			reg := providers.NewRegistry()
+			reg.Register(&countingAdapter{key: "gk-reload", onClose: func() { closes.Add(1) }})
+			h.SwapRuntime(&handlers.Runtime{Secrets: &secrets.Secrets{Version: 1, GatewayKey: "gk-reload"},
+				Registry: reg, GatewayKeys: []string{"gk-reload"}}, time.Second)
+			time.Sleep(500 * time.Microsecond)
+		}
+	}()
+	// 生成側が終わってから(stopを閉じて)chat goroutineを止める
+	close(stop)
+	wg.Wait()
+
+	// (b) 破棄不変条件: reloadの最後のRuntimeは「現行」として Swap に保持されるため
+	// (次回swap時に破棄される)、60reload中59件。Warmの60件はZero(nil swap)で全て破棄。
+	// warm中Runtime はnil-swapで dispose されるため closes は 60(零含む) + 59 = 119 のはず。
+	if closes.Load() != int64(2*rounds)-1 {
+		t.Fatalf("破棄漏れ: closes=%d, want %d (builds=%d)", closes.Load(), 2*int64(rounds)-1, builds.Load())
+	}
+	// (c) 健全性: 最後のZero後はCOLD。Warmが1回で成功すること
+	if !g.cold.Load() {
+		t.Fatal("最終状態はCOLDであるべき")
+	}
+	closes.Store(0)
+	if err := g.Warm(); err != nil {
+		t.Fatalf("最終Warm: %v", err)
+	}
+	// Warmのswapで前のRuntime(あれば)が破棄され、残骸は残らない(累積でない)
+	// (この時点でclosesは0か1: COLD直後は0、reload直後は1)
+	if got := closes.Load(); got != 0 && got != 1 {
+		t.Fatalf("最終Warm: closes=%d (0 or 1 expected)", got)
+	}
+	g.Zero()
+	if !g.waitZero(3 * time.Second) {
+		t.Fatal("最終Zeroの完了待ちがタイムアウト")
+	}
+}
+
+// countingAdapter はCloseの呼び出し回数を数えるスタブ(ストレステスト用)。
+type countingAdapter struct {
+	key     string
+	onClose func()
+	closed  atomic.Bool
+}
+
+func (a *countingAdapter) Name() string { return "openai" }
+func (a *countingAdapter) Chat(ctx context.Context, req *providers.ChatRequest) (*providers.ChatResponse, error) {
+	return nil, nil
+}
+func (a *countingAdapter) ChatStream(ctx context.Context, req *providers.ChatRequest) (<-chan providers.StreamEvent, error) {
+	return nil, nil
+}
+func (a *countingAdapter) Close() error {
+	if a.closed.CompareAndSwap(false, true) && a.onClose != nil {
+		a.onClose()
+	}
+	return nil
+}

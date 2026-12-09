@@ -197,7 +197,8 @@ func TestChatCompletions_StreamUpstreamError(t *testing.T) {
 	reg := providers.NewRegistry()
 	reg.Register(cutAdapter{})
 	h := newTestHandlers(t)
-	h.SwapRuntime(&Runtime{Config: h.Load().Config, Secrets: h.Load().Secrets, Registry: reg, GatewayKeys: h.Load().GatewayKeys})
+	old := h.Load()
+	h.SwapRuntime(&Runtime{Config: old.Config, Secrets: old.Secrets, Registry: reg, GatewayKeys: old.GatewayKeys}, 0)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",

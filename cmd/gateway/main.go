@@ -504,8 +504,13 @@ func run(check bool) error {
 	}
 	// 停止後に鍵の残存を最小化(ベストエフォート。memguard.Purgeが保護メモリも掃除する)。
 	// ドーマントCOLD時はRuntimeがnilなので何も消すものが無い(監査H1: panic解消)。
-	if rt := h.Load(); rt != nil && rt.Secrets != nil {
-		rt.Secrets.Zero()
+	// ObserveSession: refsを取ってからZeroする(M2: Zero中の破棄と競合しない)。
+	if sess := h.ObserveSession(); sess.RuntimeOrNil() != nil {
+		rt := sess.RuntimeOrNil()
+		if rt.Secrets != nil {
+			rt.Secrets.Zero()
+		}
+		sess.Release() // refsを戻す
 	}
 	return nil
 }

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -61,6 +62,50 @@ func New(rt *Runtime, log *slog.Logger, auditChain *audit.Chain) *Handlers {
 	return &Handlers{rt: rt, Audit: auditChain, Log: log, started: time.Now()}
 }
 
+// acquire はリクエスト処理の先頭で呼ぶ: rtMu 下で現行Runtimeを取り refs を+1する。
+// COLD(Runtime=nil)では rt=nil のセッションを返す(healthz等は安全に空を返す)。
+func (h *Handlers) acquire() runtimeSession {
+	h.rtMu.Lock()
+	rt := h.rt
+	if rt != nil {
+		rt.refs.Add(1)
+	}
+	h.rtMu.Unlock()
+	return runtimeSession{h: h, rt: rt}
+}
+
+// release は処理完了時に呼ぶ(refsを-1)。deferrable。nilセッションはno-op。
+func (s *runtimeSession) release() {
+	if s == nil || s.h == nil {
+		return
+	}
+	if s.rt != nil {
+		s.rt.refs.Add(-1)
+	}
+	s.h = nil
+	s.rt = nil
+}
+
+// Release は手動リリース(deferのスコープを跨ぐ管理経路用)。releaseと同一。冪等。
+func (s *runtimeSession) Release() { s.release() }
+
+// RuntimeOrNil はセッション内のRuntime(スナップショット)を返す。COLDならnil。
+func (s *runtimeSession) RuntimeOrNil() *Runtime {
+	if s == nil {
+		return nil
+	}
+	return s.rt
+}
+
+// must はRuntimeが必ず存在する前提の経路用(非dormantのbuild直後など)。nilならpanic。
+func (s *runtimeSession) must() *Runtime {
+	rt := s.RuntimeOrNil()
+	if rt == nil {
+		panic("runtimeが未初期化です")
+	}
+	return rt
+}
+
 // auditNext は監査エントリをチェーンに追加しIDを返す(チェーン未設定時は空)。
 func (h *Handlers) auditNext(fields map[string]string) string {
 	if h.Audit == nil {
@@ -106,8 +151,8 @@ func (h *Handlers) SwapRuntime(rt *Runtime, timeout time.Duration) {
 	}
 }
 
-func (h *Handlers) current() *Runtime {
-	rt := h.rt.Load()
+// disposeRuntime はRuntimeの鍵/バッファをゼロ化・解放する(ベストエフォート)。
+func disposeRuntime(rt *Runtime, log *slog.Logger) {
 	if rt == nil {
 		return
 	}

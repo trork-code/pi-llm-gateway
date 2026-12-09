@@ -41,7 +41,9 @@ func (h *Handlers) Health(w http.ResponseWriter, _ *http.Request) {
 		PID:           os.Getpid(),
 		Models:        make(map[string]modelHealthEntry, 0),
 	}
-	if rt := h.rt.Load(); rt != nil {
+	sess := h.acquire()
+	defer sess.release()
+	if rt := sess.RuntimeOrNil(); rt != nil {
 		resp.DefaultModel = rt.Config.DefaultModel
 		resp.Providers = sortedProviderNames(rt.Config)
 		resp.Models = make(map[string]modelHealthEntry, len(rt.Config.Models))
