@@ -780,6 +780,32 @@ func withFallback(found, def string) string {
 	return def
 }
 
+// adminLoopbackGuard は管理エンドポイント(/admin/*)への非ループバック接続を403で
+// 拒否するミドルウェア(監査L1)。gatewayはローカルサーバー前提のため管理は同一マシンから
+// のみ受け付ける。テストからも検証できるようパッケージ関数に切り出している。
+func adminLoopbackGuard(log *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host, _, err := net.SplitHostPort(r.RemoteAddr)
+			ip := host
+			if err != nil {
+				ip = r.RemoteAddr
+			}
+			addr := net.ParseIP(ip)
+			if addr == nil || !addr.IsLoopback() {
+				if log != nil {
+					log.Warn("管理エンドポイントへの非ループバック接続を拒否しました", "remote", ip, "path", r.URL.Path)
+				}
+				apierr.Write(w, http.StatusForbidden,
+					"admin endpoints are only available from localhost",
+					"invalid_request_error", "admin_loopback_only")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 func envInt(key string, def int64) int64 {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {

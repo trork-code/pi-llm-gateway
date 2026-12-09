@@ -109,12 +109,16 @@ func RotateSecrets(opts RotateOptions) (RotateResult, error) {
 	if !opts.SkipVerify && opts.Reload != nil {
 		fresh, err := opts.Reload()
 		if err != nil {
-			_ = restoreRotate(opts.Path, orig)
-			return RotateResult{}, fmt.Errorf("検証失敗: 新しい%sを現在の入力で復号できません(旧ファイルに復元済み)。identityもローテーションする場合は --skip-verify を付け、新しいidentityでの復号確認を先に行ってください: %w", opts.Path, err)
+			if !opts.NoBackup {
+				_ = restoreRotate(opts.Path, orig)
+			}
+			return RotateResult{}, fmt.Errorf("検証失敗: 新しい%sを現在の入力で復号できません(%s)。identityもローテーションする場合は --skip-verify を付け、新しいidentityでの復号確認を先に行ってください: %w", opts.Path, restoreNote(opts.NoBackup), err)
 		}
 		if !secretsEqual(opts.Sec, fresh) {
-			_ = restoreRotate(opts.Path, orig)
-			return RotateResult{}, errors.New("検証失敗: 回転前後でsecretsの内容が一致しません(旧ファイルに復元済み)")
+			if !opts.NoBackup {
+				_ = restoreRotate(opts.Path, orig)
+			}
+			return RotateResult{}, fmt.Errorf("検証失敗: 回転前後でsecretsの内容が一致しません(%s)", restoreNote(opts.NoBackup))
 		}
 		verified = true
 	}
@@ -124,6 +128,14 @@ func RotateSecrets(opts RotateOptions) (RotateResult, error) {
 // restoreRotate は旧ファイルを復元する(最善努力。失敗は呼び出し側のエラーで伝える)。
 func restoreRotate(path string, orig []byte) error {
 	return setup.AtomicBytes(path, orig, 0o600)
+}
+
+// restoreNote はユーザー向けの復元状況の文言(--no-backup時は復元しない旨)。
+func restoreNote(noBackup bool) string {
+	if noBackup {
+		return "--no-backup のため旧ファイルへの自動復元なし"
+	}
+	return "旧ファイルに復元済み"
 }
 
 func normalizeRecipients(list []string) []string {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -61,7 +62,6 @@ func upstreamTransport(dialer func(ctx context.Context, network, addr string) (n
 }
 
 // guardedHTTPClient はegress制御が有効ならガード付きTransportを持つクライアントを、
-// 無効なら既定のクライアントを返す。adapterの構築時に呼ばれる。
 // 無効なら素のTransportを持つクライアントを返す(いずれもタイムアウト付き: 監査L3)。
 func guardedHTTPClient() *http.Client {
 	egressMu.RLock()
@@ -93,5 +93,6 @@ func (g *guardedDialer) DialContext(ctx context.Context, network, addr string) (
 		return nil, fmt.Errorf("egress: 許可リストにない上流ホスト %q への接続を拒否しました", host)
 	}
 	var d net.Dialer
+	d.Timeout = upstreamDialTimeout
 	return d.DialContext(ctx, network, addr)
 }

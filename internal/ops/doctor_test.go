@@ -15,6 +15,7 @@ import (
 
 	"github.com/trork-code/pi-llm-gateway/internal/secrets"
 	"github.com/trork-code/pi-llm-gateway/internal/setup"
+	"net/http"
 )
 
 // doctorEnv はテスト用に runtime dir 一式を組み立てる。
