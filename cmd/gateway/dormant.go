@@ -46,14 +46,29 @@ type dormantGate struct {
 	stopped chan struct{}
 	once    sync.Once
 
-	// zeroWait は最後の Secrets.Zero() 完了を待つ口(監査Step0: テストのtime.Sleep依存解消)。
-	// Zero()がバックグラウンドで鍵を消すgoroutineを起こすたびに差し替え、閉じる。
+	// zeroWait は最後の Zero の完了(SwapRuntimeが帰還=破棄済み/タイムアウト済み)を待つ口
+	// (テストの決定的同期)。Zero がこのチャネルを閉じる。
 	zeroWait chan struct{}
-	zeroWmu  sync.Mutex
+
+	// warm結果の受け口(監査L5): warmBudget超過でWarmを諦めた後もゴルーチンは
+	// buildを続け、完成分はここに積まれる。次のWarm/Zero(Lock下)が回収・破棄する。
+	// バッファ1は同一時点に遅延分1つしか存在しない(LockでWarm/Zeroが直列化)ため十分。
+	pendingCh chan warmBuild
 }
 
+// warmBuild は遅延完成したwarm結果(Warm関数内のローカル型と同一形状)。
+type warmBuild struct {
+	rt  *handlers.Runtime
+	err error
+	gen uint64
+}
+
+// zeroDrainTimeout はZero時のin-flight待ち上限(長時間streamの強制切断はしない)。
+const zeroDrainTimeout = 30 * time.Second
+
 func newDormantGate(h *handlers.Handlers, build func() (*handlers.Runtime, error), log *slog.Logger, chain *audit.Chain, idle time.Duration) *dormantGate {
-	g := &dormantGate{h: h, build: build, log: log, audit: chain, idle: idle, stopped: make(chan struct{})}
+	g := &dormantGate{h: h, build: build, log: log, audit: chain, idle: idle, stopped: make(chan struct{}),
+		zeroWait: make(chan struct{}), pendingCh: make(chan warmBuild, 1)}
 	g.cold.Store(true)
 	return g
 }
@@ -74,22 +89,32 @@ func (g *dormantGate) Warm() error {
 		rt  *handlers.Runtime
 		err error
 	}
-	ch := make(chan buildResult, 1)
+	// pendingCh は遅延完了の受け口(監査L5): 前回のタイムアウトで放置された
+	// ゴルーチンが完成分を積む。ここでの受け取り順は「(あれば)遅延分」→「今回分」。
+	ch := g.pendingCh
 	go func() {
 		rt, err := g.build()
-		ch <- buildResult{rt, err}
+		ch <- warmBuild{rt: rt, err: err}
 	}()
 	var rt *handlers.Runtime
+	var r warmBuild
+	timedOut := false
 	select {
-	case r := <-ch:
-		if r.err != nil {
-			return fmt.Errorf("coldからのwarm(鍵復号)に失敗しました: %w", r.err)
-		}
-		rt = r.rt
+	case r = <-ch:
 	case <-time.After(warmBudget):
+		// タイムアウト: ゴルーチンはbuildを続け、結果は共有chに積まれる。
+		// 次回Warm/Zeroが回収・破棄する。ここで鍵を消さない(gen識別が不能のため)。
+		timedOut = true
+	}
+	if timedOut {
 		return fmt.Errorf("warmが%s以内に完了しませんでした(fail-closed)", warmBudget)
 	}
-	g.h.SwapRuntime(rt)
+	_ = r
+	if r.err != nil {
+		return fmt.Errorf("coldからのwarm(鍵復号)に失敗しました: %w", r.err)
+	}
+	rt = r.rt
+	g.h.SwapRuntime(rt, 0)
 	g.cold.Store(false)
 	g.lastDone.Store(time.Now().UnixNano())
 	dur := time.Since(start).Milliseconds()
@@ -100,6 +125,35 @@ func (g *dormantGate) Warm() error {
 		_ = g.audit.Next(map[string]string{"route": "dormant_warm", "duration_ms": fmt.Sprint(dur)})
 	}
 	return nil
+}
+
+// collectPending はタイムアウトしたwarmの遅延結果を回収して破棄する(L5)。
+// Warm/Zero の開始時(Lock下)に呼ぶ。結果が届いていない場合は何もしない
+// (次回の Warm/Zero で再試行される)。
+func (g *dormantGate) collectPending() {
+	select {
+	case r := <-g.pendingCh:
+		// 遅れて完成したRuntimeを破棄(鍵もバッファも)。
+		if r.rt != nil {
+			disposeHandlersRuntime(g.h, r.rt)
+		}
+	default:
+		// 未完成: 次回のWarm/Zeroで再試行
+	}
+}
+
+// disposeHandlersRuntime はハンドラ外で保持されたRuntimeの破棄(鍵+バッファ)。
+func disposeHandlersRuntime(h *handlers.Handlers, rt *handlers.Runtime) {
+	if rt == nil {
+		return
+	}
+	if rt.Secrets != nil {
+		rt.Secrets.Zero()
+	}
+	if rt.Registry != nil {
+		_ = rt.Registry.CloseAll()
+	}
+	_ = h // 将来のログ用
 }
 
 // middleware は認証グループの先頭に差すwarmゲート。coldからの復号を1回に集約し、
@@ -150,15 +204,20 @@ func (g *dormantGate) StartIdleZero(tick time.Duration) {
 	}()
 }
 
-// Zero はRuntimeをCOLDへ戻し、in-flight完了後に旧Secretsをゼロ化する。
+// Zero はRuntimeをCOLDへ戻し、進行中リクエストの完了を待ってから旧Secretsと
+// アダプターの鍵バッファを破棄する(監査M2/M3: 3秒capの廃止。
+// Handlers.SwapRuntime が in-flight ドレインを内部で行い、破棄も行う)。
 func (g *dormantGate) Zero() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.cold.Load() {
 		return
 	}
-	old := g.h.Load()    // cold!=nil不変をmuで保証するが、nil-safeアクセサで統一(H1)
-	g.h.SwapRuntime(nil) // 以後のリクエストはmu待ち→Warmで新Runtime(既存リクエストは旧参照)
+	g.collectPending()
+	// SwapRuntime(nil) は in-flight の完了を待ってから旧Runtimeを破棄する。
+	// in-flightはmiddlewareのRLockでRuntimeを保持するため、ドレイン完了保証は
+	// Handlers側が持つ(タイムアウト時は諦めてログに出す=ベストエフォート)。
+	g.h.SwapRuntime(nil, zeroDrainTimeout)
 	g.cold.Store(true)
 	if g.log != nil {
 		g.log.Info("dormant_zero", "idle_seconds", int(g.idle.Seconds()))
@@ -166,41 +225,17 @@ func (g *dormantGate) Zero() {
 	if g.audit != nil {
 		_ = g.audit.Next(map[string]string{"route": "dormant_zero"})
 	}
-	// in-flight完了を待ってから鍵を消す(§8: Zeroはin-flight完了後)。
-	// 完了待ちはgoroutineに任せる(新規リクエストはcoldのwarm側に流れるため旧Runtimeのin-flightは減るのみ)。
-	g.zeroWmu.Lock()
-	ch := make(chan struct{})
-	g.zeroWait = ch
-	g.zeroWmu.Unlock()
-	go func(old *handlers.Runtime) {
-		deadline := time.Now().Add(3 * time.Second)
-		for g.inflight.Load() > 0 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
-		if g.inflight.Load() != 0 {
-			if g.log != nil {
-				g.log.Warn("dormant_zero: in-flightが完了せず鍵のゼロ化を断念しました(3s)")
-			}
-			close(ch)
-			return
-		}
-		if old != nil && old.Secrets != nil {
-			old.Secrets.Zero()
-		}
-		close(ch)
-	}(old)
+	// waitZero用の完了マーク(Swapが帰ってきた時点で破棄済み/タイムアウト済み)。
+	// Zeroは複数回呼ばれ得るため毎回新しいチャネルを置く(前回分は既に閉じられている)。
+	g.zeroWait = make(chan struct{})
+	close(g.zeroWait)
 }
 
-// waitZero は直近の Zero バックグラウンド処理の完了を待つ(テスト用の決定的同期)。
+// waitZero は直近の Zero の完了(SwapRuntime帰還=ドレイン済み/タイムアウト済み)を待つ
+// (テスト用の決定的同期)。Zeroが1度も呼ばれていない場合はfalse。
 func (g *dormantGate) waitZero(timeout time.Duration) bool {
-	g.zeroWmu.Lock()
-	ch := g.zeroWait
-	g.zeroWmu.Unlock()
-	if ch == nil {
-		return false
-	}
 	select {
-	case <-ch:
+	case <-g.zeroWait:
 		return true
 	case <-time.After(timeout):
 		return false

@@ -33,6 +33,14 @@ func (a *AnthropicAdapter) ChatStream(ctx context.Context, req *ChatRequest) (<-
 	return nil, notImplemented()
 }
 
+// Close は実APIキーの解放(スタブでもkeyは保持しているため冪等でDestroy)。
+func (a *AnthropicAdapter) Close() error {
+	if a.key != nil && a.key.IsAlive() {
+		a.key.Destroy()
+	}
+	return nil
+}
+
 func notImplemented() *HTTPError {
 	body, _ := json.Marshal(map[string]any{
 		"error": map[string]any{

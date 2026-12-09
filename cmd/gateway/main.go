@@ -258,6 +258,9 @@ type identitySource struct {
 	cmd    string
 }
 
+// reloadDrainTimeout はreload時の進行リクエスト待ち上限(Zeroと同様、stream強制切断はしない)。
+const reloadDrainTimeout = 30 * time.Second
+
 func run(check bool) error {
 	log := slog.Default()
 
@@ -372,6 +375,8 @@ func run(check bool) error {
 	// 鍵とconfigの再読み込み(ホットリロード)。失敗時は旧状態を維持する。
 	// ドーマントCOLD時の呼び出し(READMEのSIGHUP等)は監査H1対応として安全化:
 	// gateがあれば gate.mu 経由で直列化し、COLDなら何もしない(次のwarmで新configを読む)。
+	// 監査L6: 差し替えと旧Runtimeの破棄は SwapRuntime 1箇所で行われる(交差で
+	// 片付け漏れが起きる経路は存在しない)。
 	reload := func() error {
 		if gate != nil {
 			gate.mu.Lock()
@@ -385,11 +390,7 @@ func run(check bool) error {
 		if err != nil {
 			return err
 		}
-		old := h.Load()
-		h.SwapRuntime(nrt)
-		if old != nil && old.Secrets != nil {
-			old.Secrets.Zero() // 差し替えられた旧鍵の残存を最小化(ベストエフォート)
-		}
+		h.SwapRuntime(nrt, reloadDrainTimeout)
 		log.Info("configと鍵を再読み込みしました",
 			"models", len(nrt.Config.Models),
 			"recipients", nrt.Secrets.IdentityRecipients)

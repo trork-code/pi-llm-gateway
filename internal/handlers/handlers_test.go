@@ -65,7 +65,7 @@ func TestSwapRuntime(t *testing.T) {
 	}
 
 	// 差し替え後は新エイリアスで応答する
-	h.SwapRuntime(newTestRuntime(t, "pi-slow", "other-model"))
+	h.SwapRuntime(newTestRuntime(t, "pi-slow", "other-model"), 0)
 	if ids := modelIDs(t, h); len(ids) != 1 || ids[0] != "pi-slow" {
 		t.Fatalf("after swap: ids = %v", ids)
 	}

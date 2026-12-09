@@ -31,10 +31,26 @@ type Runtime struct {
 	Registry    *providers.Registry
 	Secrets     *secrets.Secrets // 再読み込み時に旧鍵をゼロ化するため保持
 	GatewayKeys []string
+	refs        atomic.Int64 // 進行中リクエストの参照数(監査M2)。破棄は0を待つ
 }
 
+// runtimeSession は1リクエストの処理期間中、Runtimeの生存を保証するRAII。
+// acquire(refs++) → 処理(RT参照可) → release(refs--)。管理系の破棄は refs==0 のみ
+// 行われる(監査M2: TOCTOU/未同期書込みの排除)。
+type runtimeSession struct {
+	h  *Handlers
+	rt *Runtime
+}
+
+// Handlers はリクエスト処理とRuntime差し替えを調停する。
 type Handlers struct {
-	rt      *atomic.Pointer[Runtime]
+	// rtMu / rt: 管理系(SwapRuntime)が差し替える不変Runtime。
+	//   - リクエスト系は acquire() で rtMu 下の rt を取り refs を+1し、release で-1。
+	//   - 管理系は rtMu 下で差し替え、旧 refs を5ms tick・上限timeoutで待つ(M2/M3)。
+	//   - rtGen は世代(Warmの遅延完了と組み合わせるための識別)。
+	rtMu    sync.Mutex
+	rt      *Runtime
+	rtGen   uint64
 	Audit   *audit.Chain
 	Log     *slog.Logger
 	started time.Time // /healthzのuptime表示用
@@ -42,9 +58,7 @@ type Handlers struct {
 
 // New は初期Runtimeと監査チェーンでhandler群を作る(auditはnil可でその際はチェーンなし)。
 func New(rt *Runtime, log *slog.Logger, auditChain *audit.Chain) *Handlers {
-	p := new(atomic.Pointer[Runtime])
-	p.Store(rt)
-	return &Handlers{rt: p, Audit: auditChain, Log: log, started: time.Now()}
+	return &Handlers{rt: rt, Audit: auditChain, Log: log, started: time.Now()}
 }
 
 // auditNext は監査エントリをチェーンに追加しIDを返す(チェーン未設定時は空)。
@@ -55,29 +69,99 @@ func (h *Handlers) auditNext(fields map[string]string) string {
 	return h.Audit.Next(fields)
 }
 
-// SwapRuntime は鍵・configを新しいスナップショットへアトミックに差し替える。
-// 以後のリクエストは新しいRuntimeを使う。進行中のリクエストは旧Runtimeを参照し続ける。
-func (h *Handlers) SwapRuntime(rt *Runtime) { h.rt.Store(rt) }
+// SwapRuntime は鍵・configを新しいスナップショットへ差し替え、旧Runtimeを破棄する。
+// 進行中リクエスト(refs)が尽きるのを最大 timeout 待ってから(監査M2: TOCTOU解消)、
+// 旧Runtimeの鍵/バッファを解放する(監査M3: Close)。timeout<=0は10秒。
+// タイムアウト時は諦めてログに出す(鍵Zeroは次回のZero/停止で再試行ベストエフォート)。
+func (h *Handlers) SwapRuntime(rt *Runtime, timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	h.rtMu.Lock()
+	old := h.rt
+	h.rt = rt
+	h.rtGen++ // 世代を進める: 遅れて届いたWarm結果を捨てる印(監査L5)
+	h.rtMu.Unlock()
+	if old == nil {
+		return
+	}
+	dl := time.NewTimer(timeout)
+	defer dl.Stop()
+	tick := time.NewTicker(2 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if old.refs.Load() == 0 {
+			disposeRuntime(old, h.Log)
+			return
+		}
+		select {
+		case <-tick.C:
+		case <-dl.C:
+			if h.Log != nil {
+				h.Log.Warn("runtime差し替え: 進行中リクエストが完了せず鍵解放を遅延します(ベストエフォート)",
+					"timeout", timeout.String(), "inflight", old.refs.Load())
+			}
+			return
+		}
+	}
+}
 
 func (h *Handlers) current() *Runtime {
 	rt := h.rt.Load()
 	if rt == nil {
-		panic("runtimeが未初期化です")
+		return
 	}
-	return rt
+	// ZeroはSecrets自身のmutexで読み出しと同期済み(監査Step0)
+	if rt.Secrets != nil {
+		rt.Secrets.Zero()
+	}
+	if rt.Registry != nil {
+		if err := rt.Registry.CloseAll(); err != nil && log != nil {
+			log.Warn("runtime破棄: アダプター解放でエラー", "error", err)
+		}
+	}
 }
 
 // Current は現在のRuntimeを返す(旧鍵のゼロ化など、main側の管理用)。
 // Runtimeが存在することを呼び出し側が保証している場合(非dormantでのbuild直後など)のみ使う。
-func (h *Handlers) Current() *Runtime { return h.current() }
+// 返したRuntimeを使い続けるには refs を取ること(observeSessionを推奨)。破棄を伴う
+// 操作には使わない(SwapRuntimeを使う)。
+func (h *Handlers) Current() *Runtime {
+	h.rtMu.Lock()
+	defer h.rtMu.Unlock()
+	if h.rt == nil {
+		panic("runtimeが未初期化です")
+	}
+	return h.rt
+}
 
-// Load は nil セーフなRuntime取得。ドーマントCOLD(Runtime未初期化/idle-zero済み)では
-// nil を返す。reload・シグナル停止など「COLでも呼ばれ得る」管理系経路はこちらを使う
-// (監査H1: COLD時に Current() が panic してプロセスが落ちる問題の解消)。
-func (h *Handlers) Load() *Runtime { return h.rt.Load() }
+// ObserveSession は観測用のセッション(acquireと同じrefs取得)。
+// Main側の「実行状態を確認してSecretsをZeroする」等、処理完了までRuntime生存が
+// 必要な管理経路に使う(監査H1/M2)。呼び出し側はrefsを必ず戻すこと(手動refs.Add(-1))。
+func (h *Handlers) ObserveSession() runtimeSession { return h.acquire() }
+
+// Load は nil セーフなRuntime取得(一時的な観測)。ドーマントCOLD(Runtime未初期化/
+// idle-zero済み)では nil を返す。※この場限りの読み取りであり、返したRuntimeの
+// 生存は保証されない(使い続けるにはobserveSession)。破棄・差し替えにはSwapRuntime。
+func (h *Handlers) Load() *Runtime {
+	h.rtMu.Lock()
+	defer h.rtMu.Unlock()
+	return h.rt
+}
 
 // GatewayKeys は現在のgatewayキー一覧(authミドルウェア用)。
-func (h *Handlers) GatewayKeys() []string { return h.current().GatewayKeys }
+// 値はコピーするため(セッション外での安全な読み取り)、refsは不要。
+// COLD(未初期化)では空を返す(ミドルウェアはwarmを先に通るためHTTPには現れない)。
+func (h *Handlers) GatewayKeys() []string {
+	h.rtMu.Lock()
+	defer h.rtMu.Unlock()
+	if h.rt == nil {
+		return nil
+	}
+	out := make([]string, len(h.rt.GatewayKeys))
+	copy(out, h.rt.GatewayKeys)
+	return out
+}
 
 // ChatCompletions は POST /v1/chat/completions の本体。
 func (h *Handlers) ChatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -110,8 +194,11 @@ func (h *Handlers) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}),
 		)
 	}()
-
-	rt := h.current()
+	// リクエスト期間中Runtimeの生存を保証(acquire→release)。
+	// 監査M2: warm確認→Zero競合のTOCTOUをRLockの保持で塞ぐ。
+	sess := h.acquire()
+	defer sess.release()
+	rt := sess.must()
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	raw, err := io.ReadAll(r.Body)
@@ -241,7 +328,9 @@ func (h *Handlers) writeAdapterError(w http.ResponseWriter, err error) {
 
 // Models は GET /v1/models — エイリアス一覧をOpenAI互換形式で返す。
 func (h *Handlers) Models(w http.ResponseWriter, r *http.Request) {
-	rt := h.current()
+	sess := h.acquire()
+	defer sess.release()
+	rt := sess.must()
 	aliases := make([]string, 0, len(rt.Config.Models))
 	for alias := range rt.Config.Models {
 		aliases = append(aliases, alias)

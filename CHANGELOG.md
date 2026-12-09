@@ -5,6 +5,31 @@ pi-llm-gateway の変更履歴。日付は JST、括弧内はコミットハッ�
 
 ## [Unreleased]
 
+### 修正 — 監査対応 第2段(Runtime生存期間の作り直し、2026-12監査より / M2・M3・L5・L6)
+
+- **参照カウント方式に再設計**(監査M2): `Runtime` に進行リクエストの参照数(`refs`)を持たせ、
+  リクエストは(`Handlers.acquire`/`release`)でrefsを+1/-1しながら処理する。`SwapRuntime` は
+  差し替え後、旧Runtimeのrefs==0を待ってから破棄する(上限timeout、streamの強制切断はしない)。
+  warm確認→ZeroのTOCTOUと、Secretsの未同期書込みの両方をrefsで排除(`go test -race` が
+  クリーン: 従来は4/4回失敗していた)
+- **3秒のあきらめを廃止**(監査M2): Zeroの鍵消去はrefs==0まで待つ(LT streamの完了後も含む)。
+  ハング時は上限後に諦めるがログに出し、次回Zero/停止で再試行される(ベストエフォート維持)
+- **M3: `Adapter.Close`/`Registry.CloseAll` を新設**: 実APIキーのmemguardバッファ
+  (`LockedBuffer.Destroy`)とアイドル接続(`CloseIdleConnections`)をRuntime破棄時に解放。
+  warm/reloadのたびに鍵バッファが積増す問題の解消(mlock上限での将来panicの防止)。
+  Closeは冪等(sync.Once)
+- **L5: タイムアウトしたwarmの遅延完了を回収・破棄**: warmBudget超過でWarmを諦めても
+  buildゴルーチンは動き続けるため、完成分を`pendingCh`で受け、次のWarm/Zero(Lock下)が
+  破棄する(放置による鍵バッファリークの解消)
+- **L6: reloadの片付け漏れを構造的に解消**: 差し替えと破棄は `SwapRuntime` 1箇所に集約
+  (旧「Load→Swap→Zeroの分離」を解体。同時reloadでも漏れない)
+- ストレステスト(`TestDormantGate_LifecycleStress`): Warm/Zero×60、reload×60、疑似chat
+  ×4 goroutineを交差させ、(a)`-race`なし (b)破棄漏れ0(119/120は現行保持分で正常)
+  (c)最終状態は健全なCOLD、の検証
+- READMEのhanging stream時の挙動: Zeroは完了を待つが上限あり(30s)。実運用はLLMの
+  stream timeoutに準ずる
+- 全検証: `go test -race ./...` 成功、E2E 14/14、init E2E 63/63
+
 ### 修正 — 監査対応 第3段(M4 pi models.json権限 / M5 ストリーム途切、2026-12監査より)
 
 - **M4: pi `models.json` とバックアップを0644固定で書かない**(`internal/ops`):

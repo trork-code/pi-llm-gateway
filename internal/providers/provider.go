@@ -4,6 +4,7 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -64,6 +65,10 @@ type Adapter interface {
 	// 上流が途切れた場合(接続切断・行のスキャン上限超過・[DONE]無しの終端)は、閉じる直前に
 	// Err≠nil のイベントを1つ送る(handlerは[DONE]を送らずエラーとして扱う)。
 	ChatStream(ctx context.Context, req *ChatRequest) (<-chan StreamEvent, error)
+	// Close はRuntimeの破棄時に呼ぶ: 実APIキーの保護メモリ解放(mmemguard Destroy)と
+	// アイドル接続の切断(監査M3: warm/reloadのたびに積増す鍵バッファの掃当)。
+	// 冪等であること(複数回Closeしても安全)。
+	Close() error
 }
 
 var (
@@ -92,6 +97,20 @@ func (r *Registry) Get(name string) (Adapter, bool) {
 	defer r.mu.RUnlock()
 	a, ok := r.adapters[name]
 	return a, ok
+}
+
+// CloseAll は全アダプターの保護メモリとアイドル接続を解放する(Runtime破棄時に呼ぶ)。
+// 途中の個別エラーは集約して返す(1つの失敗で残りを飛ばさない)。冪等。
+func (r *Registry) CloseAll() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var errs []error
+	for _, a := range r.adapters {
+		if err := a.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", a.Name(), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // readAllLimit はrから最大limitバイト読み取る。

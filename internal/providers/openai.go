@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/awnumar/memguard"
 )
@@ -17,10 +18,11 @@ import (
 // リクエストはmodel差し替えのみ、レスポンスはそのまま返す。
 // OpenAI互換の他社API(Ollama Cloudなど)にも同じ仕組みを流用できる。
 type OpenAIAdapter struct {
-	name    string                 // registryキー。OpenAI互換の他プロバイダー(NewOpenAICompat)で差し替える
-	BaseURL string                 // 例: https://api.openai.com/v1
-	key     *memguard.LockedBuffer // 実APIキー(mlock保護・メモリ内暗号化・確実なパージ)
-	HTTP    *http.Client
+	name      string                 // registryキー。OpenAI互換の他プロバイダー(NewOpenAICompat)で差し替える
+	BaseURL   string                 // 例: https://api.openai.com/v1
+	key       *memguard.LockedBuffer // 実APIキー(mlock保護・メモリ内暗号化・確実なパージ)
+	HTTP      *http.Client
+	closeOnce sync.Once // Close冪等化(監査M3)。memguardの二重Destroy防止
 }
 
 // NewOpenAI はOpenAI本体(openai)向けアダプターを作る。
@@ -48,6 +50,25 @@ func sealKey(k string) *memguard.LockedBuffer {
 	b.Freeze()
 	return b
 }
+
+// closeOpenAICompat はOpenAI互換アダプターの解放処理を共通化する(OpenAI互換の全種で使用)。
+// 冪等(複数回呼び出し安全: memguardの二重Destroyを防ぐためsync.Once)。
+func closeOpenAICompat(a *OpenAIAdapter) error {
+	a.closeOnce.Do(func() {
+		if a.key != nil && a.key.IsAlive() {
+			a.key.Destroy()
+		}
+		if a.HTTP != nil {
+			if tr, ok := a.HTTP.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		}
+	})
+	return nil
+}
+
+// Close はRuntime破棄時の解放(実APIキーのDestroy+アイドル接続切断)。冪等。
+func (a *OpenAIAdapter) Close() error { return closeOpenAICompat(a) }
 
 // keyString は実APIキーを保護メモリから取り出して文字列として返す。
 // net/httpのヘッダは文字列を要求するため、この瞬間だけ文字列化する(短命なコピー)。
