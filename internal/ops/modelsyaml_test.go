@@ -351,3 +351,53 @@ func TestPiInstall_FileModes(t *testing.T) {
 		}
 	})
 }
+
+// 監査L7回帰: バックアップ名はミリ秒解像度(同一秒の2回書き込みで衝突しない)。
+func TestBackupPiModels_NoCollisionWithinSecond(t *testing.T) {
+	dir := t.TempDir()
+	mPath := filepath.Join(dir, "models.json")
+	if err := os.WriteFile(mPath, []byte(`{"providers":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b1, err := backupPiModels(mPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := backupPiModels(mPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b1 == b2 {
+		t.Fatalf("同一秒のバックアップが衝突した(監査L7): %s", b1)
+	}
+}
+
+// 監査L7回帰: providers が配列などの非オブジェクトの場合、黙って置換せずエラー。
+func TestPiInstall_RejectsNonObjectProviders(t *testing.T) {
+	dir := t.TempDir()
+	mPath := filepath.Join(dir, "models.json")
+	if err := os.WriteFile(mPath, []byte(`{"providers": []}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := PiInstall(PiInstallOptions{
+		ModelsPath: mPath, BaseURL: "http://127.0.0.1:18080/v1", Aliases: piAliases(),
+		GatewayKey: "gk-test",
+	})
+	if err == nil {
+		t.Fatal("壊れたproviders型が黙って置換された(監査L7回帰)")
+	}
+	if !strings.Contains(err.Error(), "オブジェクトである必要") {
+		t.Fatalf("エラー文言がprovidersに言及していない: %v", err)
+	}
+}
+
+// 監査L9回帰: WindowsタスクXMLのusernameはエスケープされる(アカウント名に&等を含められる)。
+func TestWindowsTaskDef_XMLEscapesUsername(t *testing.T) {
+	xml := windowsTaskDef(`C:\gw\gateway.exe`, "serve --winhide", `DOMAIN\foo&bar<script>`, "desc")
+	if strings.Contains(xml, "foo&bar<script>") {
+		t.Fatal("usernameがエスケープされずにXMLへ直埋めされた(監査L9回帰)")
+	}
+	if !strings.Contains(xml, "foo&amp;bar&lt;script&gt;") {
+		t.Fatalf("エスケープ後のusernameが無い: %s", xml)
+	}
+}

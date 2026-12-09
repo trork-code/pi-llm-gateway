@@ -38,6 +38,28 @@ func SetEgressAllowlist(hosts []string) error {
 	return nil
 }
 
+// upstreamTimeouts は監査L3対応の上流タイムアウト群。
+// 応答全体のTimeoutは設定しない(LLMのstreamは長時間に及ぶため接続切断してしまう)。
+// dial/TLS/応答ヘッダまでのタイムアウトで「ハングした上流」を検知する。
+const (
+	upstreamDialTimeout   = 10 * time.Second
+	upstreamTLSHandshake  = 10 * time.Second
+	upstreamHeaderTimeout = 30 * time.Second
+	upstreamIdleConnTTL   = 90 * time.Second
+)
+
+// upstreamTransport は共通のトランスポート(タイムアウト付き)。
+func upstreamTransport(dialer func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Transport {
+	t := &http.Transport{
+		DialContext:           dialer,
+		TLSHandshakeTimeout:   upstreamTLSHandshake,
+		ResponseHeaderTimeout: upstreamHeaderTimeout,
+		IdleConnTimeout:       upstreamIdleConnTTL,
+		MaxIdleConnsPerHost:   8,
+	}
+	return t
+}
+
 // guardedHTTPClient はegress制御が有効ならガード付きTransportを持つクライアントを、
 // 無効なら既定のクライアントを返す。adapterの構築時に呼ばれる。
 // 無効なら素のTransportを持つクライアントを返す(いずれもタイムアウト付き: 監査L3)。
