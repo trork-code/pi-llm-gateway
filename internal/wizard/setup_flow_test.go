@@ -1,6 +1,7 @@
 package wizard
 
 import (
+	"bufio"
 	"encoding/json"
 	"io"
 	"log/slog"
