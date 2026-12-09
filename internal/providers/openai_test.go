@@ -115,13 +115,108 @@ func TestOpenAIAdapter_ChatStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	for chunk := range ch {
-		got = append(got, string(chunk))
+	for ev := range ch {
+		if ev.Err != nil {
+			t.Fatalf("unexpected stream error: %v", ev.Err)
+		}
+		got = append(got, string(ev.Data))
 	}
 	if len(got) != 2 {
 		t.Fatalf("chunks = %v", got)
 	}
 	if !strings.Contains(got[0], "\"id\":\"1\"") {
 		t.Fatalf("chunk0 = %q", got[0])
+	}
+}
+
+// 監査M5回帰: 上流が接続を切った場合(中途半端なchunkの後にEOF)、チャネルは閉じる前に
+// Err≠nilを1つ流すこと(正常完了と区別して[DONE]を送らせる前提の契約)。
+func TestOpenAIAdapter_ChatStream_UpstreamCut(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\"}\n\n")
+		w.(http.Flusher).Flush() // chunkを先にクライアントへ到達させる
+		// [DONE]を送らずに接続を切断する(HijackerでRST代わり)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer srv.Close()
+
+	a := NewOpenAI(srv.URL, "test-key")
+	ch, err := a.ChatStream(context.Background(), &ChatRequest{
+		Alias: "pi-fast", ResolvedModel: "gpt-4.1-mini",
+		RawBody: []byte(`{"model":"pi-fast","stream":true}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawData, sawErr := false, error(nil)
+	for ev := range ch {
+		if ev.Err != nil {
+			sawErr = ev.Err
+			break
+		}
+		sawData = true
+	}
+	if !sawData {
+		t.Fatal("切断前のchunkが1つも届いていない")
+	}
+	if sawErr == nil {
+		t.Fatal("上流切断がエラーイベントとして報告されていない(監査M5回帰)")
+	}
+}
+
+// 監査M5回帰: [DONE]を送らず正常EOFで終わった場合もエラーイベントが届くこと。
+func TestOpenAIAdapter_ChatStream_EndsWithoutDone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\"}\n\n")
+		// Writeを終える=正常EOFだが[DONE]なし
+	}))
+	defer srv.Close()
+
+	a := NewOpenAI(srv.URL, "test-key")
+	ch, err := a.ChatStream(context.Background(), &ChatRequest{
+		Alias: "pi-fast", ResolvedModel: "gpt-4.1-mini",
+		RawBody: []byte(`{"model":"pi-fast","stream":true}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lastErr error
+	for ev := range ch {
+		lastErr = ev.Err
+	}
+	if lastErr == nil {
+		t.Fatal("[DONE]なしの終端がエラーとして報告されていない(監査M5回帰)")
+	}
+	if !strings.Contains(lastErr.Error(), "[DONE]") {
+		t.Fatalf("エラー文言が実態と合わない: %v", lastErr)
+	}
+}
+
+// 正常([DONE]あり)のときエラーイベントを出さないことの担保。
+func TestOpenAIAdapter_ChatStream_DoneProducesNoError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\"}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	a := NewOpenAI(srv.URL, "test-key")
+	ch, err := a.ChatStream(context.Background(), &ChatRequest{
+		Alias: "pi-fast", ResolvedModel: "gpt-4.1-mini",
+		RawBody: []byte(`{"model":"pi-fast","stream":true}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ev := range ch {
+		if ev.Err != nil {
+			t.Fatalf("normal [DONE] completion reported an error: %v", ev.Err)
+		}
 	}
 }

@@ -587,11 +587,31 @@ func PiInstall(opts PiInstallOptions) (PiInstallResult, error) {
 	if err != nil {
 		return PiInstallResult{}, err
 	}
-	if err := writeFileSafe(opts.ModelsPath, out, 0o644); err != nil {
+	// 既存ファイルの権限を引き継ぐ(無ければ0600)。gatewayキーを含むため
+	// 誰でも読める0644固定は禁止(監査M4)
+	mode, err := keepFileMode(opts.ModelsPath)
+	if err != nil {
+		return PiInstallResult{}, err
+	}
+	if err := writeFileSafe(opts.ModelsPath, out, mode); err != nil {
 		return PiInstallResult{}, err
 	}
 	return PiInstallResult{GatewayKey: key, ReusedKey: reused, BackupPath: backup,
 		Changed: true, ModelsCount: len(opts.Aliases)}, nil
+}
+
+// keepFileMode は既存ファイルのモードを返す(未存在なら0600: gatewayキー等を含むファイル
+// は作成時点から所有者のみに限る。監査M4)。実行ビットが既に立っている場合もそのまま
+// 維持する(明示的意図とみなす)。
+func keepFileMode(path string) (os.FileMode, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0o600, nil
+		}
+		return 0, err
+	}
+	return fi.Mode().Perm(), nil
 }
 
 const baseUrlKey = "baseUrl"
@@ -643,6 +663,7 @@ func loadPiModels(path string) (map[string]any, map[string]any, error) {
 }
 
 // backupPiModels は既存 models.json をタイムスタンプ付きで退避し、3世代に整理する。
+// 退避先は元ファイルと同一の権限(監査M4: 鍵を含むファイルを0644固定で複製しない)。
 func backupPiModels(path string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -653,7 +674,11 @@ func backupPiModels(path string) (string, error) {
 	}
 	ts := time.Now().Format("20060102-150405")
 	bak := path + ".bak-" + ts
-	if err := os.WriteFile(bak, data, 0o644); err != nil {
+	mode := os.FileMode(0o600)
+	if fi, statErr := os.Stat(path); statErr == nil {
+		mode = fi.Mode().Perm()
+	}
+	if err := os.WriteFile(bak, data, mode); err != nil {
 		return "", fmt.Errorf("バックアップ作成に失敗(%s): %w", bak, err)
 	}
 	pruneBackups(path)
@@ -714,5 +739,10 @@ func PiUninstall(modelsPath string) error {
 	if _, err := backupPiModels(modelsPath); err != nil {
 		return err
 	}
-	return writeFileSafe(modelsPath, out, 0o644)
+	// 既存権限を引き継ぐ(監査M4: 0644固定は禁止)
+	mode, err := keepFileMode(modelsPath)
+	if err != nil {
+		return err
+	}
+	return writeFileSafe(modelsPath, out, mode)
 }

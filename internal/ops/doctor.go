@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -446,7 +447,10 @@ func doctorPi(paths setup.Paths, port, piPath string, opts DoctorOptions) []Chec
 		cDrift.Status, cDrift.Detail = CheckOK,
 			fmt.Sprintf("%d/%d model ids match (id = model name)%s, baseUrl ok", len(want), len(gw.Models), legacyNote)
 	}
-	return []Check{cKey, cDrift}
+	// 権限検査(監査M4): gatewayキーを含むmodels.jsonとそのバックアップが
+	// group/other readableなら warn(実行ユーザーが自分で絞る)
+	cPerm := checkPiFilePerms(piPath)
+	return []Check{cKey, cDrift, cPerm}
 }
 
 // piModels は pi 側 models.json から doctor が必要な形だけ取り出す構造。

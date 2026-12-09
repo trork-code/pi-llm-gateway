@@ -45,6 +45,13 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("provider error: status=%d body=%s", e.Status, string(e.Body))
 }
 
+// StreamEvent はChatStreamのチャネル要素。Data=nil・Err≠nilで上流エラー/切断を表す
+// (監査M5: 途切れたstreamを正常完了として[DONE]を送らないための契約)。
+type StreamEvent struct {
+	Data []byte // OpenAI互換chunkのpayload(JSON)。エラー時はnil
+	Err  error  // 上流読み取りエラー(接続切断・スキャン上限超過等)。正常時nil。チャネル終端の直前に1回だけ送られる
+}
+
 // Adapter は各プロバイダーが実装すべきインターフェース。
 // やることは共通: OpenAI形式を受け取り、そのプロバイダー向けに送り、結果をOpenAI形式で返す。
 type Adapter interface {
@@ -52,9 +59,11 @@ type Adapter interface {
 	Name() string
 	// Chat は非streamのリクエストを処理する。
 	Chat(ctx context.Context, req *ChatRequest) (*ChatResponse, error)
-	// ChatStream はstreamのリクエストを処理し、OpenAI互換chunkのpayload(JSON)を流すチャネルを返す。
+	// ChatStream はstreamのリクエストを処理し、OpenAI互換chunkpayloadを流すチャネルを返す。
 	// チャネルは完了時に閉じる。"data: [DONE]"はhandler側が送るためここには含めない。
-	ChatStream(ctx context.Context, req *ChatRequest) (<-chan []byte, error)
+	// 上流が途切れた場合(接続切断・行のスキャン上限超過・[DONE]無しの終端)は、閉じる直前に
+	// Err≠nil のイベントを1つ送る(handlerは[DONE]を送らずエラーとして扱う)。
+	ChatStream(ctx context.Context, req *ChatRequest) (<-chan StreamEvent, error)
 }
 
 var (

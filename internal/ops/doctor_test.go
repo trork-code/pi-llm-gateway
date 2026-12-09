@@ -196,8 +196,8 @@ func TestDoctorAllOK(t *testing.T) {
 	if err != nil {
 		t.Fatalf("doctor: %v", err)
 	}
-	if got := len(rep.Checks); got != 10 {
-		t.Fatalf("check数 = %d, want 10", got)
+	if got := len(rep.Checks); got != 11 { // 1-10 + 5b(pi file permissions, 監査M4)
+		t.Fatalf("check数 = %d, want 11", got)
 	}
 	if rep.Failures() != 0 {
 		for _, c := range rep.Checks {
@@ -217,6 +217,20 @@ func TestDoctorAllOK(t *testing.T) {
 	}
 	if c := rep.byNo(9); c.Status != CheckOK || !strings.Contains(c.Detail, "0.2.0") {
 		t.Errorf("check9 = %s/%s", c.Status, c.Detail)
+	}
+	// 5b(pi file permissions): writePi は0600で書くためOK
+	var c5b *Check
+	for i := range rep.Checks {
+		if strings.Contains(rep.Checks[i].Label, "pi file permissions") {
+			c5b = &rep.Checks[i]
+		}
+	}
+	if c5b == nil || c5b.Status != CheckOK {
+		if c5b == nil {
+			t.Error("check5b (pi file permissions) が存在しない")
+		} else {
+			t.Errorf("check5b = %s/%s, want ok", c5b.Status, c5b.Detail)
+		}
 	}
 }
 

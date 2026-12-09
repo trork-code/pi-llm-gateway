@@ -283,3 +283,71 @@ func TestPiUninstall(t *testing.T) {
 }
 
 // --- (ヘルパ無し) ---
+
+// 監査M4回帰: pi models.json(とバックアップ)は0644固定で書かない。
+// 新規作成=0600、既存=権限継承。gatewayキーを含むため誰でも読める権限は禁止。
+func TestPiInstall_FileModes(t *testing.T) {
+	t.Run("new file is 0600", func(t *testing.T) {
+		dir := t.TempDir()
+		mPath := filepath.Join(dir, "models.json")
+		if _, err := PiInstall(PiInstallOptions{
+			ModelsPath: mPath, BaseURL: "http://127.0.0.1:18080/v1", Aliases: piAliases(),
+			NewGatewayKey: func() (string, error) { return "gk-fresh-mode", nil },
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(mPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("新規models.jsonの権限 = %v, want 0600", perm)
+		}
+	})
+
+	t.Run("existing mode is inherited", func(t *testing.T) {
+		dir := t.TempDir()
+		mPath := filepath.Join(dir, "models.json")
+		if err := os.WriteFile(mPath, []byte(`{"providers":{}}`), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PiInstall(PiInstallOptions{
+			ModelsPath: mPath, BaseURL: "http://127.0.0.1:18080/v1", Aliases: piAliases(),
+			NewGatewayKey: func() (string, error) { return "gk-inherit-mode", nil },
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(mPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o640 {
+			t.Fatalf("既存ファイルの権限が維持されない: %v, want 0640", perm)
+		}
+	})
+
+	t.Run("backup inherits source mode", func(t *testing.T) {
+		dir := t.TempDir()
+		mPath := filepath.Join(dir, "models.json")
+		if err := os.WriteFile(mPath, []byte(`{"providers":{}}`), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PiInstall(PiInstallOptions{
+			ModelsPath: mPath, BaseURL: "http://127.0.0.1:18080/v1", Aliases: piAliases(),
+			NewGatewayKey: func() (string, error) { return "gk-backup-mode", nil },
+		}); err != nil {
+			t.Fatal(err)
+		}
+		baks, _ := filepath.Glob(mPath + ".bak-*")
+		if len(baks) != 1 {
+			t.Fatalf("バックアップが1つでない: %v", baks)
+		}
+		fi, err := os.Stat(baks[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o640 {
+			t.Fatalf("バックアップの権限 = %v, want 0640(元ファイル継承)", perm)
+		}
+	})
+}

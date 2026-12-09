@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -103,7 +105,9 @@ func (a *OpenAIAdapter) Chat(ctx context.Context, req *ChatRequest) (*ChatRespon
 
 // ChatStream は上流のSSE行("data: {...}")をそのままOpenAI互換chunkとして流す。
 // contextがキャンセルされると(=クライアントが切断されると)上流の読み取りも中断する。
-func (a *OpenAIAdapter) ChatStream(ctx context.Context, req *ChatRequest) (<-chan []byte, error) {
+// 上流の読み取りが異常終了した場合(接続切断・行のスキャン上限超過)、閉じる直前に
+// Err≠nilのイベントを1つ送る(監査M5: 途切れを[DONE]扱いにしない)。
+func (a *OpenAIAdapter) ChatStream(ctx context.Context, req *ChatRequest) (<-chan StreamEvent, error) {
 	resp, err := a.do(ctx, req, true)
 	if err != nil {
 		return nil, err
@@ -114,7 +118,7 @@ func (a *OpenAIAdapter) ChatStream(ctx context.Context, req *ChatRequest) (<-cha
 		return nil, &HTTPError{Status: resp.StatusCode, Body: body}
 	}
 
-	ch := make(chan []byte)
+	ch := make(chan StreamEvent)
 	go func() {
 		defer close(ch)
 		defer resp.Body.Close()
@@ -133,7 +137,7 @@ func (a *OpenAIAdapter) ChatStream(ctx context.Context, req *ChatRequest) (<-cha
 				return
 			}
 			select {
-			case ch <- []byte(payload):
+			case ch <- StreamEvent{Data: []byte(payload)}:
 			case <-ctx.Done():
 				return
 			}

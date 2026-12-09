@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -25,9 +26,9 @@ func (stubAdapter) Chat(ctx context.Context, req *providers.ChatRequest) (*provi
 	}, nil
 }
 
-func (stubAdapter) ChatStream(ctx context.Context, req *providers.ChatRequest) (<-chan []byte, error) {
-	ch := make(chan []byte, 1)
-	ch <- []byte(`{"id":"x","choices":[{"delta":{"content":"hi"}}]}`)
+func (stubAdapter) ChatStream(ctx context.Context, req *providers.ChatRequest) (<-chan providers.StreamEvent, error) {
+	ch := make(chan providers.StreamEvent, 1)
+	ch <- providers.StreamEvent{Data: []byte(`{"id":"x","choices":[{"delta":{"content":"hi"}}]}`)}
 	close(ch)
 	return ch, nil
 }
@@ -171,5 +172,43 @@ func TestRequestLogger(t *testing.T) {
 	RequestLogger(log, nil)(next).ServeHTTP(rec, req)
 	if rec.Code != http.StatusTeapot {
 		t.Fatalf("status = %d, want 418", rec.Code)
+	}
+}
+
+// cutAdapter は上流切断を擬似する(1chunk→エラーイベント→close)。監査M5のhandler側:
+// エラーイベントで[DONE]を送らず、OpenAI互換形のerrorイベントで打ち切ることを検証する。
+type cutAdapter struct{}
+
+func (cutAdapter) Name() string { return providers.ProviderOpenAI }
+
+func (cutAdapter) Chat(ctx context.Context, req *providers.ChatRequest) (*providers.ChatResponse, error) {
+	return &providers.ChatResponse{Status: http.StatusOK, Body: []byte(`{}`)}, nil
+}
+
+func (cutAdapter) ChatStream(ctx context.Context, req *providers.ChatRequest) (<-chan providers.StreamEvent, error) {
+	ch := make(chan providers.StreamEvent, 2)
+	ch <- providers.StreamEvent{Data: []byte(`{"id":"partial"}`)}
+	ch <- providers.StreamEvent{Err: errors.New("upstream stream interrupted: connection reset by peer")}
+	close(ch)
+	return ch, nil
+}
+
+func TestChatCompletions_StreamUpstreamError(t *testing.T) {
+	reg := providers.NewRegistry()
+	reg.Register(cutAdapter{})
+	h := newTestHandlers(t)
+	h.SwapRuntime(&Runtime{Config: h.Load().Config, Secrets: h.Load().Secrets, Registry: reg, GatewayKeys: h.Load().GatewayKeys})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"pi-fast","stream":true,"messages":[]}`))
+	h.ChatCompletions(rec, req)
+
+	body := rec.Body.String()
+	if strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("上流エラーで[DONE]が送られた(監査M5): %q", body)
+	}
+	if !strings.Contains(body, "upstream_stream_interrupted") {
+		t.Fatalf("errorイベントが届いていない: %q", body)
 	}
 }

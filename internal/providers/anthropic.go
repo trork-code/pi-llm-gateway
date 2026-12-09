@@ -29,7 +29,7 @@ func (a *AnthropicAdapter) Chat(ctx context.Context, req *ChatRequest) (*ChatRes
 	return nil, notImplemented()
 }
 
-func (a *AnthropicAdapter) ChatStream(ctx context.Context, req *ChatRequest) (<-chan []byte, error) {
+func (a *AnthropicAdapter) ChatStream(ctx context.Context, req *ChatRequest) (<-chan StreamEvent, error) {
 	return nil, notImplemented()
 }
 

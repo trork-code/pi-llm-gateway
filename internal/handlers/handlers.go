@@ -176,8 +176,10 @@ func (h *Handlers) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 }
 
 // streamChat はchunkを受け取るたびに data: {...}\n\n として書き出し、最後に data: [DONE]\n\n を送る。
+// 上流エラーイベント(Sc.Err()/接続切断/途中終端)が届いた場合は[DONE]を送らず、
+// OpenAI互換のerrorイベントで打ち切り、ログに残す(監査M5: 途切れを正常扱いしない)。
 func (h *Handlers) streamChat(w http.ResponseWriter, r *http.Request, ad providers.Adapter, req *providers.ChatRequest) {
-	chunks, err := ad.ChatStream(r.Context(), req)
+	events, err := ad.ChatStream(r.Context(), req)
 	if err != nil {
 		h.writeAdapterError(w, err)
 		return
@@ -187,8 +189,30 @@ func (h *Handlers) streamChat(w http.ResponseWriter, r *http.Request, ad provide
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
-	for chunk := range chunks {
-		if err := sse.WriteChunk(w, fl, chunk); err != nil {
+	for ev := range events {
+		if ev.Err != nil {
+			// 上流の異常終端。クライアントへはOpenAI互換形のerrorイベント、
+			// ログへは詳細(監査M5: 応答を200完了として記録しない)。
+			h.Log.Error("上流ストリームが異常終了しました", "error", ev.Err,
+				"alias", req.Alias, "provider", ad.Name(), "model", req.ResolvedModel,
+				"audit_id", h.auditNext(map[string]string{
+					"route": "chat_completions_stream_error", "alias": req.Alias,
+					"provider": ad.Name(), "model": req.ResolvedModel,
+					"stream": "true",
+				}))
+			payload, merr := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"message": "upstream stream failed (truncated response)",
+					"type":    "api_error",
+					"code":    "upstream_stream_interrupted",
+				},
+			})
+			if merr == nil {
+				_ = sse.WriteChunk(w, fl, payload)
+			}
+			return // [DONE]は送らない
+		}
+		if err := sse.WriteChunk(w, fl, ev.Data); err != nil {
 			// 書き込み失敗=クライアント切断とみなす。r.Context()経由で上流へのリクエストも中断される
 			h.Log.Info("chunkの書き込みに失敗しました(クライアント切断)", "error", err)
 			return

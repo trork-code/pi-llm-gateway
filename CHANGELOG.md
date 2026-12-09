@@ -5,6 +5,22 @@ pi-llm-gateway の変更履歴。日付は JST、括弧内はコミットハッ�
 
 ## [Unreleased]
 
+### 修正 — 監査対応 第3段(M4 pi models.json権限 / M5 ストリーム途切、2026-12監査より)
+
+- **M4: pi `models.json` とバックアップを0644固定で書かない**(`internal/ops`):
+  既存ファイルの権限を引き継ぎ、新規作成は0600(gatewayキーを含むため)。`PiInstall`/`PiUninstall`
+  と `.bak-*` 退避の両方を対象。**doctor item5bを新設**: models.json とバックアップを検査し、
+  group/other 可読なら warn・書込可なら fail(`chmod 600 …` を提案)
+- **M5: 上流ストリームの途切れを正常完了として扱わない**(`internal/providers` + `internal/handlers`):
+  `ChatStream` のチャネル要素を `StreamEvent{Data, Err}` に変更。上流が接続切断・
+  スキャン上限超過・**[DONE]無しの正常EOF**で終わった場合、閉じる前に Err≠nil を1つ流す。
+  handlerはエラーイベントで `data: [DONE]` を**送らず**、OpenAI互換形のerrorイベント
+  (`upstream_stream_interrupted`)を送り、ログに詳細(監査ログ: route=chat_completions_stream_error)
+  を残す。コーディングエージェントが途切れた応答を完成とみなす問題の解消
+- テスト: 上流切断(先頭chunk到達後にEOF)・[DONE]無しEOF・*[DONE]ありはエラーを出さない*の
+  3経路(providers)と、handlerがエラーイベントで打ち切り[DONE]を送らないこと(handlers)
+- 全検証: `go test -race ./...` 成功、E2E 14/14、init E2E 63/63
+
 ### 修正 — 監査対応 第1段(CI race+H1/H2、2026-12監査より)
 
 - **CI に `go test -race ./...` を追加**(監査Step0): ドーマント周りのdata raceは
