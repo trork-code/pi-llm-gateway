@@ -48,7 +48,8 @@ func Load(path string) (*Config, error) {
 // LoadAllowEmpty は Load と同じだが、models が空(ウィザードでモデル登録をスキップした環境)
 // でもエラーにしない。default_model が空のままの場合も許す。モデル解決は ResolveRequest が
 // 常に miss を返すだけで、リクエストは未知モデルの400として扱われる(serve は待ち受け可能)。
-// validateStrict=Validate との差分はこの2箇所のみ(他の検証は同一)。
+// 空のまま許されるのは models 0件(default_model も空)のときだけ。モデルが1件でもあれば
+// Validate と同一の検査が走る(M6 回帰: 「default_model が空」だけでは検査を飛ばさない)。
 func LoadAllowEmpty(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -58,22 +59,15 @@ func LoadAllowEmpty(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("%sのYAML解析に失敗: %w", path, err)
 	}
-	if len(c.Models) == 0 || c.DefaultModel == "" {
-		// 空許容: providers の参照整合だけは検査する(存在チェック以外は Validate と同じ)
-		for key, mc := range c.Models {
-			_ = key
-			if mc.Model == "" {
-				mc.Model = key
-				c.Models[key] = mc
-			}
+	if len(c.Models) == 0 && c.DefaultModel == "" {
+		// 真の空(ウィザードskip)のみ: provider定義の整合だけ検査して許す
+		if err := c.validateProviders(); err != nil {
+			return nil, fmt.Errorf("%sの検証に失敗: %w", path, err)
 		}
-	} else if err := c.Validate(); err != nil {
-		return nil, fmt.Errorf("%sの検証に失敗: %w", path, err)
+		return &c, nil
 	}
-	for _, pc := range c.Providers {
-		if pc.BaseURL == "" {
-			return nil, fmt.Errorf("%sの検証に失敗: provider base_urlが未設定です", path)
-		}
+	if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("%sの検証に失敗: %w", path, err)
 	}
 	return &c, nil
 }
@@ -86,13 +80,16 @@ func (c *Config) Validate() error {
 	if len(c.Models) == 0 {
 		return fmt.Errorf("models が空です")
 	}
-	if _, ok := c.Models[c.DefaultModel]; !ok {
-		return fmt.Errorf("default_model %q が models に存在しません", c.DefaultModel)
+	if c.DefaultModel != "" {
+		if _, ok := c.Models[c.DefaultModel]; !ok {
+			return fmt.Errorf("default_model %q が models に存在しません", c.DefaultModel)
+		}
+	} else {
+		return fmt.Errorf("default_model が指定されていません")
 	}
 	for key, mc := range c.Models {
 		if mc.Model == "" {
 			mc.Model = key // 実モデル名キー: model省略はキーと同義(新規約)
-			c.Models[key] = mc
 		}
 		if mc.Provider == "" || mc.Model == "" {
 			return fmt.Errorf("model %q: provider/model は必須です", key)
@@ -103,6 +100,19 @@ func (c *Config) Validate() error {
 		}
 		if pc.BaseURL == "" {
 			return fmt.Errorf("provider %q: base_url は必須です", mc.Provider)
+		}
+		c.Models[key] = mc
+	}
+	return nil
+}
+
+// validateProviders は providers セクションの単体検査(base_url必須)。
+// Validate(モデルあり)と LoadAllowEmpty(models空=ウィザードskip)の共用。両者の
+// 検査内容のずれを防ぐため、ここにまとめる。
+func (c *Config) validateProviders() error {
+	for name, pc := range c.Providers {
+		if pc.BaseURL == "" {
+			return fmt.Errorf("provider %q: base_url は必須です", name)
 		}
 	}
 	return nil

@@ -133,3 +133,50 @@ func TestModelNameSetAndLegacy(t *testing.T) {
 		t.Errorf("FindOwnersOfModel = %v", owners)
 	}
 }
+
+// --- LoadAllowEmpty(ウィザード --skip-model 環境の空許容) ---------------------
+
+// 空(models 0件・default_model無し)は許される。
+const emptyYAML = `
+models: {}
+providers:
+  openai:
+    base_url: https://api.openai.com/v1
+`
+
+func TestLoadAllowEmpty_EmptyOK(t *testing.T) {
+	if _, err := LoadAllowEmpty(writeTemp(t, emptyYAML)); err != nil {
+		t.Fatalf("空configは許容されるべき: %v", err)
+	}
+}
+
+// M6 回帰: default_model が空でも、モデルが登録されている場合は Validate と同一の
+// 検査(未知provider参照・必須項目)を行うこと。"空許容"は models 0件のときだけ。
+func TestLoadAllowEmpty_ModelsPresentStillValidated(t *testing.T) {
+	broken := `
+default_model: ""
+models:
+  broken:
+    provider: nosuch
+    model: x
+providers:
+  real:
+    base_url: https://api.openai.com/v1
+`
+	if _, err := LoadAllowEmpty(writeTemp(t, broken)); err == nil {
+		t.Fatal("default_modelが空でも未知providerの参照は弾かれるべき(M6回帰)")
+	}
+	badBase := `
+default_model: ""
+models:
+  m:
+    provider: real
+    model: x
+providers:
+  real:
+    base_url: ""
+`
+	if _, err := LoadAllowEmpty(writeTemp(t, badBase)); err == nil {
+		t.Fatal("base_url欠落のprovider参照は弾かれるべき")
+	}
+}
