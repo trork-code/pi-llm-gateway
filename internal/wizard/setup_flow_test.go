@@ -422,3 +422,172 @@ func TestRunInteractive_SkipModel(t *testing.T) {
 		t.Fatalf("skip時にpi models.jsonが書かれた: %s", data)
 	}
 }
+
+// stubCatalog は askModelCatalog の上流一覧取得をテスト用に差し替える。
+// 呼び出されたことを記録する(フォールバック検証用)。
+type stubCatalog struct {
+	calls int64
+	items []UpstreamModel
+	err   error
+}
+
+var catalogStub atomic.Pointer[stubCatalog]
+
+func installCatalogStub(t *testing.T, items []UpstreamModel, err error) *stubCatalog {
+	t.Helper()
+	s := &stubCatalog{items: items, err: err}
+	catalogStub.Store(s)
+	prev := listUpstreamImpl
+	listUpstreamImpl = func(baseURL, apiKey string, timeout time.Duration) ([]UpstreamModel, error) {
+		s.calls++
+		return s.items, s.err
+	}
+	t.Cleanup(func() {
+		listUpstreamImpl = prev
+		catalogStub.Store(nil)
+	})
+	return s
+}
+
+// --- askModelCatalog(上流カタログ選択) --------------------------------------
+
+func catalogProv() Provider {
+	p, _ := Look("ollamacloud")
+	return p
+}
+
+// 番号選択: 一覧が提示され、番号で選べる。skipトークンも有効。
+func TestAskModelCatalog_PickByNumber(t *testing.T) {
+	_ = installCatalogStub(t, []UpstreamModel{
+		{ID: "gpt-oss:120b", Created: 99},
+		{ID: "minimax-m3.1-flash", Created: 120, Popular: true},
+		{ID: "glm-5.3:cloud", Created: 50},
+	}, nil)
+	prov := catalogProv()
+	in := bufio.NewReader(strings.NewReader("2\n"))
+	out := &strings.Builder{}
+	model, ok := askModelCatalog(in, out, prov, "k")
+	if !ok {
+		t.Fatalf("選択が失敗: %s", out.String())
+	}
+	if model != "minimax-m3.1-flash" {
+		t.Fatalf("selected = %q, want minimax-m3.1-flash\n出力:\n%s", model, out.String())
+	}
+	if !strings.Contains(out.String(), "[popular]") {
+		t.Errorf("popular タグ表示が無い:\n%s", out.String())
+	}
+}
+
+// 手入力: 候補に無いモデル名を直接入れるとそのまま採用される。
+func TestAskModelCatalog_ManualEntry(t *testing.T) {
+	_ = installCatalogStub(t, []UpstreamModel{{ID: "gpt-oss:120b"}}, nil)
+	prov := catalogProv()
+	in := bufio.NewReader(strings.NewReader("my-fine-tune:7b\n"))
+	out := &strings.Builder{}
+	model, ok := askModelCatalog(in, out, prov, "k")
+	if !ok || model != "my-fine-tune:7b" {
+		t.Fatalf("model = %q, ok = %v (出力: %s)", model, ok, out.String())
+	}
+}
+
+// skipトークン: 空文字列を返す(ウィザード側で SkipModel に変換)。
+func TestAskModelCatalog_SkipToken(t *testing.T) {
+	_ = installCatalogStub(t, []UpstreamModel{{ID: "gpt-oss:120b"}}, nil)
+	prov := catalogProv()
+	in := bufio.NewReader(strings.NewReader("SKIP\n"))
+	out := &strings.Builder{}
+	model, ok := askModelCatalog(in, out, prov, "k")
+	if !ok || model != "" {
+		t.Fatalf("model = %q, ok = %v", model, ok)
+	}
+}
+
+// 空Enter → 既定(Suggest)。
+func TestAskModelCatalog_EmptyEnterTakesSuggest(t *testing.T) {
+	_ = installCatalogStub(t, []UpstreamModel{{ID: "gpt-oss:120b"}}, nil)
+	prov := catalogProv() // Suggest = gpt-oss:120b
+	in := bufio.NewReader(strings.NewReader("\n"))
+	out := &strings.Builder{}
+	model, ok := askModelCatalog(in, out, prov, "k")
+	if !ok || model != prov.Suggest {
+		t.Fatalf("model = %q (want %q), ok = %v", model, prov.Suggest, ok)
+	}
+}
+
+// f(無料のみ): pricing解釈済みの [free] だけを再表示し、そこから番号選択できる。
+func TestAskModelCatalog_FreeFilter(t *testing.T) {
+	_ = installCatalogStub(t, []UpstreamModel{
+		{ID: "paid/model-1", Created: 30},
+		{ID: "vendor/model-name:free", Free: true, Created: 20},
+		{ID: "vendor/another:free", Free: true, Created: 10},
+	}, nil)
+	prov, _ := Look("openrouter")
+	in := bufio.NewReader(strings.NewReader("f\n2\n"))
+	out := &strings.Builder{}
+	model, ok := askModelCatalog(in, out, prov, "k")
+	if !ok {
+		t.Fatalf("選択失敗:\n%s", out.String())
+	}
+	if model != "vendor/another:free" {
+		t.Fatalf("model = %q, want 2番目のfree\n出力:\n%s", model, out.String())
+	}
+}
+
+// p(popularのみ): Popular のだけ再表示(Suggestの自動追加は行われないproviderで検証)。
+func TestAskModelCatalog_PopularFilter(t *testing.T) {
+	_ = installCatalogStub(t, []UpstreamModel{
+		{ID: "a/popular-1", Popular: true},
+		{ID: "b/normal", Created: 5},
+		{ID: "c/popular-2", Popular: true},
+	}, nil)
+	prov := Provider{ID: "test", Title: "Test", BaseURL: "http://127.0.0.1:1/v1", Suggest: "a/popular-1"}
+	in := bufio.NewReader(strings.NewReader("p\n2\n"))
+	out := &strings.Builder{}
+	model, ok := askModelCatalog(in, out, prov, "k")
+	if !ok {
+		t.Fatalf("選択失敗:\n%s", out.String())
+	}
+	if model != "c/popular-2" {
+		t.Fatalf("model = %q (出力:\n%s)", model, out.String())
+	}
+}
+
+// s(検索): 部分一致で絞ってから番号選択。
+func TestAskModelCatalog_Search(t *testing.T) {
+	_ = installCatalogStub(t, []UpstreamModel{
+		{ID: "llama-3.3-70b"},
+		{ID: "gpt-oss:120b"},
+		{ID: "llama-3.1-8b"},
+	}, nil)
+	prov := catalogProv()
+	in := bufio.NewReader(strings.NewReader("s\nllama\n2\n"))
+	out := &strings.Builder{}
+	model, ok := askModelCatalog(in, out, prov, "k")
+	if !ok {
+		t.Fatalf("選択失敗:\n%s", out.String())
+	}
+	if model != "llama-3.1-8b" {
+		t.Fatalf("model = %q (want llama-3.1-8b)\n出力:\n%s", model, out.String())
+	}
+}
+
+// 一覧取得失敗(ネット不通等)→ askModel が手入力へフォールバック(TestMainのスタブが使える)。
+func TestAskModel_FallsBackToManualOnFailure(t *testing.T) {
+	prov := catalogProv()
+	in := bufio.NewReader(strings.NewReader("gpt-oss:120b\n"))
+	out := &strings.Builder{}
+	model, ok := askModel(in, out, prov, "k")
+	if !ok || model != "gpt-oss:120b" {
+		t.Fatalf("フォールバック後のmodel = %q, ok = %v", model, ok)
+	}
+	if !strings.Contains(out.String(), "upstream catalog unavailable") {
+		t.Fatalf("フォールバックの案内が無い:\n%s", out.String())
+	}
+	// skipトークンはフォールバック経路でも動く(AskModelPlain)
+	in = bufio.NewReader(strings.NewReader("skip\n"))
+	out = &strings.Builder{}
+	model, ok = askModel(in, out, prov, "")
+	if !ok || model != "" {
+		t.Fatalf("skip = %q, ok = %v", model, ok)
+	}
+}

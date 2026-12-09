@@ -3,6 +3,7 @@ package wizard
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 )
