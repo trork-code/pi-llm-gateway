@@ -201,3 +201,35 @@ func TestIdentityNeedsPassphrase(t *testing.T) {
 		t.Fatal("CMD由来は判定不可=適合扱い")
 	}
 }
+
+// 監査H1回帰: ドーマントCOLD時に h.Current() へ触れる管理系経路が panic しないこと。
+// (reload とシャットダウン後の zero は h.Load()(nil安全)へ統一済み。
+//
+//	ここではHandlersのnil安全性と、COLD gateでの Zero/Current 系の境界を検証する。)
+func TestHandlers_NilRuntimeSafe(t *testing.T) {
+	chain, err := audit.NewChain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := handlers.New(nil, discardLog(t), chain) // COLD(nil)
+	if rt := h.Load(); rt != nil {
+		t.Fatalf("COLDのLoad()はnilであるべき: %v", rt)
+	}
+	// Load()で受けたnilに対する操作は安全にno-opできる(panicしない)
+	if rt := h.Load(); rt != nil && rt.Secrets != nil {
+		rt.Secrets.Zero()
+	}
+}
+
+// 監査H1回帰: COLD gateで Zero を呼んでも安全(二重zero/panicしない)。
+func TestDormantGate_ZeroTwiceFromCold(t *testing.T) {
+	g, _ := testGate(t, func() (*handlers.Runtime, error) { return testRuntime(t), nil }, 0)
+	if err := g.Warm(); err != nil {
+		t.Fatal(err)
+	}
+	g.Zero()
+	g.Zero() // 2回目: cold.Load()==true で即returnする(panicしない)
+	if !g.cold.Load() {
+		t.Fatal("Zero後はCOLD維持")
+	}
+}

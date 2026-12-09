@@ -157,7 +157,7 @@ func (g *dormantGate) Zero() {
 	if g.cold.Load() {
 		return
 	}
-	old := g.h.Current()
+	old := g.h.Load()    // cold!=nil不変をmuで保証するが、nil-safeアクセサで統一(H1)
 	g.h.SwapRuntime(nil) // 以後のリクエストはmu待ち→Warmで新Runtime(既存リクエストは旧参照)
 	g.cold.Store(true)
 	if g.log != nil {
