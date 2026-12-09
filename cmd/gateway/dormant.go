@@ -85,10 +85,6 @@ func (g *dormantGate) Warm() error {
 		return nil
 	}
 	start := time.Now()
-	type buildResult struct {
-		rt  *handlers.Runtime
-		err error
-	}
 	// pendingCh は遅延完了の受け口(監査L5): 前回のタイムアウトで放置された
 	// ゴルーチンが完成分を積む。ここでの受け取り順は「(あれば)遅延分」→「今回分」。
 	ch := g.pendingCh

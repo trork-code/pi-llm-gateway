@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/trork-code/pi-llm-gateway/internal/audit"
 	"github.com/trork-code/pi-llm-gateway/internal/handlers"
+	"github.com/trork-code/pi-llm-gateway/internal/providers"
 	"github.com/trork-code/pi-llm-gateway/internal/secrets"
 	"github.com/trork-code/pi-llm-gateway/internal/setup"
 )

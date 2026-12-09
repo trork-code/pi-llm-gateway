@@ -19,6 +19,8 @@ type stubAdapter struct{}
 
 func (stubAdapter) Name() string { return providers.ProviderOpenAI }
 
+func (stubAdapter) Close() error { return nil }
+
 func (stubAdapter) Chat(ctx context.Context, req *providers.ChatRequest) (*providers.ChatResponse, error) {
 	return &providers.ChatResponse{
 		Status: http.StatusOK,
@@ -180,6 +182,8 @@ func TestRequestLogger(t *testing.T) {
 type cutAdapter struct{}
 
 func (cutAdapter) Name() string { return providers.ProviderOpenAI }
+
+func (cutAdapter) Close() error { return nil }
 
 func (cutAdapter) Chat(ctx context.Context, req *providers.ChatRequest) (*providers.ChatResponse, error) {
 	return &providers.ChatResponse{Status: http.StatusOK, Body: []byte(`{}`)}, nil
