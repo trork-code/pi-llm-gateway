@@ -131,9 +131,17 @@ curl -s --max-time 3 "$base/v1/models" -H "Authorization: Bearer $key1" >"$WORK/
 contains "エイリアス列挙(/v1/models)" '"pi-e2e"' "$WORK/models.json"
 
 log "=== 5. pi uninstall / install(再マージ) ==="
-GATEWAY_KEY="$key1" "$GW" pi uninstall >/dev/null && log "ok   pi uninstall"
+if GATEWAY_KEY="$key1" "$GW" pi uninstall >/dev/null; then
+  log "ok   pi uninstall"
+else
+  fail "pi uninstall 失敗"
+fi
 lacks "uninstall後gatewayブロック無し" '"gateway": {' "$GATEWAY_PI_MODELS"
-GATEWAY_KEY="$key1" "$GW" pi install >/dev/null && log "ok   pi install(再マージ)"
+if GATEWAY_KEY="$key1" "$GW" pi install >/dev/null; then
+  log "ok   pi install(再マージ)"
+else
+  fail "pi install 失敗"
+fi
 expect "uninstall→installでキー不変" "$key1" "$(grep -o 'gk-[0-9a-f]*' "$GATEWAY_PI_MODELS" | head -1)"
 
 log "=== 6. 稼働中への変更反映(メニュー系コアの-notify相当) ==="
@@ -278,9 +286,12 @@ contains "status: state token(未登録/登録済みどちらも可: 実機は�
 log "=== 10. skip-model(モデル登録をスキップしたセットアップ) ==="
 SKIP_RT="$WORK/home-skip/.pi-gateway"
 mkdir -p "$WORK/home-skip"
-"$GW" init --provider ollamacloud --api-key env:OLLAMA_API_KEY --skip-model --yes \
-  --runtime-dir "$SKIP_RT" --port "$port" --no-start >"$WORK/skip.out" 2>"$WORK/skip.err" \
-  && log "ok   init --skip-model --yes 成功" || fail "init --skip-model --yes 失敗"
+if "$GW" init --provider ollamacloud --api-key env:OLLAMA_API_KEY --skip-model --yes \
+    --runtime-dir "$SKIP_RT" --port "$port" --no-start >"$WORK/skip.out" 2>"$WORK/skip.err"; then
+  log "ok   init --skip-model --yes 成功"
+else
+  fail "init --skip-model --yes 失敗"
+fi
 contains "skip: モデル未登録案内" "no model registered" "$WORK/skip.out"
 lacks "skip: configにモデルが無い" "gpt-oss" "$SKIP_RT/config/models.yaml"
 contains "skip: providerセクションは生成" "ollamacloud" "$SKIP_RT/config/models.yaml"
@@ -299,7 +310,7 @@ CONFIG_FILE="$SKIP_RT/config/models.yaml" SECRETS_FILE="$SKIP_RT/secrets/secrets
   "$SKIP_RT/bin/gateway" serve >"$WORK/skip-serve.log" 2>&1 &
 SERVE_PID=$!
 ok_up=""
-for i in 1 2 3 4 5 6 7 8 9 10; do
+for _i in 1 2 3 4 5 6 7 8 9 10; do
   if curl -s --max-time 1 "$base/healthz" 2>/dev/null | grep -q '"models": {}'; then ok_up=1; break; fi
   sleep 0.5
 done
