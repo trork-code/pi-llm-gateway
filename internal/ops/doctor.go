@@ -453,6 +453,57 @@ func doctorPi(paths setup.Paths, port, piPath string, opts DoctorOptions) []Chec
 	return []Check{cKey, cDrift, cPerm}
 }
 
+// checkPiFilePerms は pi models.json と .bak-* を調べ、group/other 書込可→fail、
+// 読取可→warn とする(監査M4)。ファイルが無い場合はskip(4で案内済み)。
+// item番号は5b(pi系の追加検査。既存1-10の番号体系を崩さない)。
+func checkPiFilePerms(piPath string) Check {
+	c := Check{No: 5, Label: "pi file permissions (5b)"}
+	candidates := append([]string{piPath}, piBackupsOf(piPath)...)
+	if len(candidates) == 0 {
+		c.Status = CheckSkip
+		c.Detail = "pi models.json not found (permission not checkable)"
+		return c
+	}
+	var worldRead, worldWrite []string
+	for _, p := range candidates {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		perm := fi.Mode().Perm()
+		if perm&0o002 != 0 {
+			worldWrite = append(worldWrite, filepath.Base(p))
+		}
+		if perm&0o004 != 0 {
+			worldRead = append(worldRead, filepath.Base(p))
+		}
+	}
+	switch {
+	case len(worldWrite) > 0:
+		c.Status, c.Detail, c.Fix = CheckFail,
+			fmt.Sprintf("world-writable: %s (contains the gateway key)", strings.Join(worldWrite, ", ")),
+			"chmod 600 "+piPath+" (and its .bak-* backups)"
+	case len(worldRead) > 0:
+		c.Status, c.Detail, c.Fix = CheckWarn,
+			fmt.Sprintf("group/other readable: %s — any local user can read the gateway key", strings.Join(worldRead, ", ")),
+			"chmod 600 "+piPath+" (and its .bak-* backups)"
+	default:
+		c.Status = CheckOK
+		c.Detail = fmt.Sprintf("%d file(s) are owner-only", len(candidates))
+	}
+	return c
+}
+
+// piBackupsOf は models.json.bak-* の相対名一覧(ソート済み)。
+func piBackupsOf(path string) []string {
+	matches, _ := filepath.Glob(path + ".bak-*")
+	names := make([]string, 0, len(matches))
+	for _, m := range matches {
+		names = append(names, m)
+	}
+	return names
+}
+
 // piModels は pi 側 models.json から doctor が必要な形だけ取り出す構造。
 type piModels struct {
 	Providers map[string]*piGateway `json:"providers"`

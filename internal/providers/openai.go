@@ -142,6 +142,20 @@ func (a *OpenAIAdapter) ChatStream(ctx context.Context, req *ChatRequest) (<-cha
 				return
 			}
 		}
+		// Scan()がfalseで抜けた=上流EOF。正常終了([DONE]受信済み)は上でreturn済み。
+		// ここに来るのは [DONE] を受けずに終端した場合 → エラーとして報告する
+		if serr := sc.Err(); serr != nil {
+			select {
+			case ch <- StreamEvent{Err: fmt.Errorf("upstream stream interrupted: %w", serr)}:
+			case <-ctx.Done():
+			}
+			return
+		}
+		// sc.Err()==nil(EOF)でも[DONE]が無ければ途切れた終端とみなす(監査M5)
+		select {
+		case ch <- StreamEvent{Err: errors.New("upstream stream ended without [DONE]")}:
+		case <-ctx.Done():
+		}
 	}()
 	return ch, nil
 }
