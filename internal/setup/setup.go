@@ -13,6 +13,8 @@
 package setup
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -95,6 +98,36 @@ type State struct {
 	Aliases        []string `json:"aliases"`
 	DefaultModel   string   `json:"default_model"`
 	PiRegistered   bool     `json:"pi_registered"`
+
+	// GatewayKeyHashes は各gatewayキーのSHA-256(16進64文字)。監査M1:
+	// ドーマントCOLDでもキー照合ができるよう、復号済みキーの「検証器のみ」を
+	// 非秘匿のsetup.jsonに焼く(キー自体は書かない)。wizardとkeys add/removeが更新。
+	// 古い環境には存在しない(サーバー側はフォールバックで警告する)。
+	GatewayKeyHashes []string `json:"gateway_key_hashes,omitempty"`
+}
+
+// HashGatewayKey はgatewayキー1本のSHA-256(16進64文字)を返す(監査M1の検証器)。
+func HashGatewayKey(key string) string {
+	h := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(h[:])
+}
+
+// SyncGatewayKeyHashes は state.GatewayKeyHashes を keys(復号済みの一覧)に一致させる。
+// keys add/remove と wizard の保存直後に呼ぶ(呼び出し側が SaveState を担う)。
+// 順序はソート済みに正規化するため、状態ファイルのdiffが安定する。
+func SyncGatewayKeyHashes(st *State, keys []string) {
+	hashes := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		hashes = append(hashes, HashGatewayKey(k))
+	}
+	sort.Strings(hashes)
+	if st == nil {
+		return
+	}
+	st.GatewayKeyHashes = hashes
 }
 
 // LoadState は setup.json を読む。存在しない場合は nil(未セットアップ)を返す。

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/trork-code/pi-llm-gateway/internal/apierr"
 	"github.com/trork-code/pi-llm-gateway/internal/audit"
+	"github.com/trork-code/pi-llm-gateway/internal/auth"
 	"github.com/trork-code/pi-llm-gateway/internal/handlers"
 	"github.com/trork-code/pi-llm-gateway/internal/setup"
 )
@@ -29,6 +31,20 @@ import (
 // warmBudget はcoldからのwarm(復号)に許される上限(§8: 設定項目にしない)。
 const warmBudget = 10 * time.Second
 
+// warm失敗後のバックオフ(監査M1): 指数増加(1s起点、上限30s)。
+const (
+	warmFailBackoffBase = 1 * time.Second
+	warmFailBackoffMax  = 30 * time.Second
+)
+
+// min64 は2整数の小さい方。
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 // dormantGate はcold/warmの状態を管理する。
 type dormantGate struct {
 	h     *handlers.Handlers
@@ -37,6 +53,15 @@ type dormantGate struct {
 	audit *audit.Chain
 
 	idle time.Duration // IDLE_ZERO_MINUTES。0=Zero化しない(常時warm)
+
+	// coldAuth はドーマントCOLD用のキー検証器(監査M1)。
+	// ハッシュだけを保持し、認証済みリクエストのみがwarmを起こす。
+	// 供給源: (1) setup.json の gateway_key_hashes (起動時、NewHashVerifierFromHashes)
+	// (2) 初回warm後のRuntimeから獲得(平文は保持せず即時ハッシュ化)。
+	coldAuth       *auth.HashVerifier
+	coldAuthSeeded atomic.Bool  // 初回warm由来のseedingが済んだか
+	nextWarmAfter  atomic.Int64 // この時刻以前のリクエストは503で即帰す(バックオフ)
+	warmFails      atomic.Int64 // 連続warm失敗数(バックオフの基数)
 
 	mu       sync.Mutex   // Warm/Zeroの直列化
 	inflight atomic.Int64 // 認証済みリクエストの進行数(RuntimeのZero競合防止)
@@ -56,6 +81,14 @@ type dormantGate struct {
 	pendingCh chan warmBuild
 }
 
+// auditNext は監査エントリの追加(ゲート保持のチェーン。nil時は空ID)。
+func (g *dormantGate) auditNext(fields map[string]string) string {
+	if g.audit == nil {
+		return ""
+	}
+	return g.audit.Next(fields)
+}
+
 // warmBuild は遅延完成したwarm結果(Warm関数内のローカル型と同一形状)。
 type warmBuild struct {
 	rt  *handlers.Runtime
@@ -66,9 +99,10 @@ type warmBuild struct {
 // zeroDrainTimeout はZero時のin-flight待ち上限(長時間streamの強制切断はしない)。
 const zeroDrainTimeout = 30 * time.Second
 
-func newDormantGate(h *handlers.Handlers, build func() (*handlers.Runtime, error), log *slog.Logger, chain *audit.Chain, idle time.Duration) *dormantGate {
+func newDormantGate(h *handlers.Handlers, build func() (*handlers.Runtime, error), log *slog.Logger, chain *audit.Chain, idle time.Duration, coldKeyHashes []string) *dormantGate {
 	g := &dormantGate{h: h, build: build, log: log, audit: chain, idle: idle, stopped: make(chan struct{}),
-		zeroWait: make(chan struct{}), pendingCh: make(chan warmBuild, 1)}
+		zeroWait: make(chan struct{}), pendingCh: make(chan warmBuild, 1),
+		coldAuth: auth.NewHashVerifierFromHashes(coldKeyHashes)}
 	g.cold.Store(true)
 	return g
 }
@@ -113,6 +147,12 @@ func (g *dormantGate) Warm() error {
 	g.h.SwapRuntime(rt, 0)
 	g.cold.Store(false)
 	g.lastDone.Store(time.Now().UnixNano())
+	// 監査M1: 初回warm後に検証器を獲得する(setup.jsonにハッシュが無い環境の
+	// フォールバック)。平文は保持せず即ハッシュ化。setup.json由来の集合が既に
+	// ある場合(NonEmpty)は上書きしない(reloadが差し替える)。
+	if g.coldAuth.Empty() && len(rt.GatewayKeys) > 0 {
+		g.coldAuth.Set(rt.GatewayKeys)
+	}
 	dur := time.Since(start).Milliseconds()
 	if g.log != nil {
 		g.log.Info("dormant_warm", "duration_ms", dur)
@@ -152,15 +192,90 @@ func disposeHandlersRuntime(h *handlers.Handlers, rt *handlers.Runtime) {
 	_ = h // 将来のログ用
 }
 
-// middleware は認証グループの先頭に差すwarmゲート。coldからの復号を1回に集約し、
-// in-flight を数えて idle-zero の競合を防ぐ。
+// authAndWarm は認証済みリクエストのみをwarmに通す(監査M1の核)。
+// 戻り値 false の場合は応答済み(クライアントへは書き込み済み)で呼び出し側は中断する。
+func (g *dormantGate) authAndWarm(w http.ResponseWriter, r *http.Request) bool {
+	// バックオフ(監査M1): 失敗直後のwarmは即諦める(未認証プロセス起動増幅の絞り)
+	if now := time.Now().UnixNano(); g.nextWarmAfter.Load() > now {
+		waitMs := (g.nextWarmAfter.Load() - now) / int64(time.Millisecond)
+		w.Header().Set("Retry-After", strconv.FormatInt((waitMs/1000)+1, 10))
+		apierr.Write(w, http.StatusServiceUnavailable,
+			"gateway is warming up, try again shortly", "internal_error", "warming_unavailable")
+		return false
+	}
+	if err := g.Warm(); err != nil {
+		// 監査M1: 内部エラー(identityファイルパス・シークレットマネージャのstderr等)
+		// をクライアントへ返さない。詳細はログのみ、クライアントへは一般文。
+		if g.log != nil {
+			g.log.Error("warm(鍵復号)に失敗しました", "error", err,
+				"audit_id", g.auditNext(map[string]string{"route": "warm_failed"}))
+		}
+		// 指数バックオフ: 連続失敗数に応じ 1s→2s→4s→… 最大30s
+		fails := g.warmFails.Add(1)
+		wait := warmFailBackoffBase << min64(fails-1, 5)
+		if wait > warmFailBackoffMax {
+			wait = warmFailBackoffMax
+		}
+		g.nextWarmAfter.Store(time.Now().UnixNano() + int64(wait))
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(wait/time.Second)+1, 10))
+		apierr.Write(w, http.StatusServiceUnavailable,
+			"gateway is warming up, try again shortly", "internal_error", "warming_unavailable")
+		return false
+	}
+	g.warmFails.Store(0) // 成功でリセット
+	return true
+}
+
+// middleware は認証グループの先頭に差すwarmゲート。
+// 監査M1の設計:
+//   - COLD + 検証器あり(setup.jsonのハッシュ/初回warm後に獲得): ハッシュ照合。
+//     一致したリクエストのみwarm(復号)に進む。無認証/不一致は401(warm発火なし)。
+//   - COLD + 検証器なし(古い環境・手動構成): 従来動作(warm→認証)へフォールバック。
+//     初回warm後に検証器が獲得され、以後のCOLDでは塞がる。起動時に警告済み。
+//   - WARM: 通常どおりauthミドルウェアが鍵照合する(gateはinflight管理のみ)。
+//   - warm失敗は一律一般文の503(Retry-After付き)+指数バックオフ(詳細はログのみ)。
 func (g *dormantGate) middleware() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if err := g.Warm(); err != nil {
-				apierr.Write(w, 500, err.Error(), "internal_error", nil)
+			if !g.cold.Load() {
+				// WARM: 通常経路(inflight管理だけ行う)
+				g.inflight.Add(1)
+				defer func() {
+					if v := g.inflight.Add(-1); v == 0 {
+						g.lastDone.Store(time.Now().UnixNano())
+					}
+				}()
+				next.ServeHTTP(w, r)
 				return
 			}
+			if g.coldAuth.Empty() {
+				// フォールバック(検証器なし): 従来動作(warm→auth)
+				if err := g.Warm(); err != nil {
+					g.rejectWarm(w)
+					return
+				}
+				g.inflight.Add(1)
+				defer func() {
+					if v := g.inflight.Add(-1); v == 0 {
+						g.lastDone.Store(time.Now().UnixNano())
+					}
+				}()
+				next.ServeHTTP(w, r)
+				return
+			}
+			// COLD認証: ハッシュ照合 → 一致のみwarmへ(監査M1の核)
+			presented := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !g.coldAuth.Match(presented) {
+				apierr.Write(w, http.StatusUnauthorized,
+					"認証に失敗しました(gatewayキーが不正です)", "authentication_error", "invalid_api_key")
+				return
+			}
+			if err := g.Warm(); err != nil {
+				g.rejectWarm(w)
+				return
+			}
+			// warm成功: presented は検証器で照合済み。Runtimeの鍵との二重照合は省略
+			// (バックオフ中のraceで鍵が変わっても、次のリクエストからauth側で照合する)。
 			g.inflight.Add(1)
 			defer func() {
 				if v := g.inflight.Add(-1); v == 0 {
@@ -170,6 +285,24 @@ func (g *dormantGate) middleware() func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// rejectWarm はwarm失敗を一般化された503で返す(詳細はログのみ、クライアントへは一般文)。
+// 指数バックオフを進めて以後の試行を抑制する。
+func (g *dormantGate) rejectWarm(w http.ResponseWriter) {
+	if g.log != nil {
+		g.log.Error("warm(鍵復号)に失敗しました",
+			"audit_id", g.auditNext(map[string]string{"route": "warm_failed"}))
+	}
+	fails := g.warmFails.Add(1)
+	wait := warmFailBackoffBase << min64(fails-1, 5)
+	if wait > warmFailBackoffMax {
+		wait = warmFailBackoffMax
+	}
+	g.nextWarmAfter.Store(time.Now().UnixNano() + int64(wait))
+	w.Header().Set("Retry-After", strconv.FormatInt(int64(wait/time.Second)+1, 10))
+	apierr.Write(w, http.StatusServiceUnavailable,
+		"gateway is warming up, try again shortly", "internal_error", "warming_unavailable")
 }
 
 // StartIdleZero はアイドル監視ループを起動する(idle<=0なら何もしない)。

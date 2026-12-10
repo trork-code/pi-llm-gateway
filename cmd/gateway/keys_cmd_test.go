@@ -15,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/trork-code/pi-llm-gateway/internal/secrets"
+	"github.com/trork-code/pi-llm-gateway/internal/setup"
 )
 
 // discardLog はテスト中のログを無効化する。
@@ -267,7 +268,7 @@ func TestFinishKeysOpRequiresRecipients(t *testing.T) {
 	sec := &secrets.Secrets{Version: 1, GatewayKey: "gk-a"}
 	kf := &keyFlags{addr: resolveGatewayURL("")}
 	var out strings.Builder
-	err := finishKeysOp(discardLog(t), sec, filepath.Join(t.TempDir(), "x.age"), kf, &out)
+	err := finishKeysOp(discardLog(t), sec, filepath.Join(t.TempDir(), "x.age"), setup.Paths{SetupJSON: filepath.Join(t.TempDir(), "setup.json")}, kf, &out)
 	if err == nil || !strings.Contains(err.Error(), "recipient") {
 		t.Errorf("recipient必須の拒否なし: %v", err)
 	}

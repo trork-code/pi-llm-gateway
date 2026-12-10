@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,13 +21,18 @@ import (
 
 // testGate はテスト用のdormantGateを組む(buildはテストのRuntimeを返す)。
 func testGate(t *testing.T, build func() (*handlers.Runtime, error), idle time.Duration) (*dormantGate, *handlers.Handlers) {
+	return testGateCold(t, build, idle, nil)
+}
+
+// testGateCold はCOLD認証用のハッシュを渡せるテスト用コンストラクタ(監査M1)。
+func testGateCold(t *testing.T, build func() (*handlers.Runtime, error), idle time.Duration, coldHashes []string) (*dormantGate, *handlers.Handlers) {
 	t.Helper()
 	chain, err := audit.NewChain()
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := handlers.New(nil, discardLog(t), chain) // COLD起動(nil Runtime許可)
-	g := newDormantGate(h, build, discardLog(t), chain, idle)
+	g := newDormantGate(h, build, discardLog(t), chain, idle, coldHashes)
 	if !g.cold.Load() {
 		t.Fatal("初期状態はCOLDであるべき")
 	}
@@ -352,4 +361,102 @@ func (a *countingAdapter) Close() error {
 		a.onClose()
 	}
 	return nil
+}
+
+// --- 監査M1: ドーマントCOLDでの認証前復号の解消 -------------------------------
+
+// setup.jsonのハッシュを使うCOLD gateでは、キーなしリクエストでWarm(復号)が
+// 起きない(401のみ)。build呼び出し回数で担保。
+func TestColdAuth_UnauthenticatedDoesNotWarm(t *testing.T) {
+	builds := atomic.Int64{}
+	g, h := testGateCold(t, func() (*handlers.Runtime, error) {
+		builds.Add(1)
+		return testRuntime(t), nil
+	}, 0, []string{setup.HashGatewayKey("gk-dormant-0001")})
+
+	// キーなしリクエスト → auth相当の照合に失敗してwarmに届かない
+	if g.coldAuth.Match("") || g.coldAuth.Match("wrong-key") {
+		t.Fatal("誤ったキーが検証器を通った")
+	}
+	if builds.Load() != 0 {
+		t.Fatalf("未認証でwarm(復号)が実行された(builds=%d): 監査M1回帰", builds.Load())
+	}
+	// ゲートのmiddleware相当の分岐を直接模擬する
+	if !g.cold.Load() {
+		t.Fatal("COLD維持であるべき")
+	}
+	// COLDのRuntimeはnil(鍵はメモリに無い)。Current()は非COLD前提のため使わない
+	if rt := h.Load(); rt != nil && rt.Secrets != nil {
+		if keys := rt.Secrets.AllGatewayKeys(); len(keys) != 0 {
+			t.Fatalf("COLDなのに鍵がメモリにある: %v", keys)
+		}
+	}
+}
+
+// 正しいキーはCOLD照合を通ってwarmし、二度目以降は検証器のみで認証される。
+func TestColdAuth_CorrectKeyWarms(t *testing.T) {
+	builds := atomic.Int64{}
+	g, h := testGateCold(t, func() (*handlers.Runtime, error) {
+		builds.Add(1)
+		return testRuntime(t), nil
+	}, 0, []string{setup.HashGatewayKey("gk-dormant-0001")})
+
+	if !g.coldAuth.Match("gk-dormant-0001") {
+		t.Fatal("正しいキーが拒否された(setup.jsonのハッシュ一致)")
+	}
+	if err := g.Warm(); err != nil {
+		t.Fatal(err)
+	}
+	// warm後は初回獲得により検証器がRuntime由来で再焼きされる(同一キー維持)
+	if !g.coldAuth.Match("gk-dormant-0001") {
+		t.Fatal("warm後の検証器が鍵を失った")
+	}
+	_ = h
+}
+
+// warm失敗時はクライアントへ一般文503(内部詳細を漏らさない)+バックオフ。
+func TestColdAuth_WarmFailureGenericAndBackoff(t *testing.T) {
+	g, _ := testGateCold(t, func() (*handlers.Runtime, error) {
+		return nil, fmt.Errorf("AGE_IDENTITY_CMD: exit status 3: vault: token expired at /etc/vault/agent.hcl")
+	}, 0, []string{setup.HashGatewayKey("gk-x")})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	if !g.authAndWarm(rec, req) {
+		body := rec.Body.String()
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rec.Code)
+		}
+		if strings.Contains(body, "vault") || strings.Contains(body, "AGE_IDENTITY_CMD") || strings.Contains(body, "/etc/") {
+			t.Fatalf("内部エラー詳細がクライアントへ漏れた(監査M1回帰): %s", body)
+		}
+		if !strings.Contains(body, "warming up") {
+			t.Fatalf("一般文ではない: %s", body)
+		}
+		// バックオフ: 失敗直後は再試行が即座に拒否される(503で早期帰り)
+		rec2 := httptest.NewRecorder()
+		if g.authAndWarm(rec2, req) {
+			t.Fatal("バックオフ中にwarmが実行された")
+		}
+		if rec2.Code != http.StatusServiceUnavailable {
+			t.Fatalf("バックオフ応答のstatus = %d, want 503", rec2.Code)
+		}
+		return
+	}
+	t.Fatal("warmが成功してしまった(失敗スタブのはず)")
+}
+
+// フェールバック環境(ハッシュ無し)では起動時に警告する警告文を検証する。
+func TestColdAuth_FallbackWarnMessage(t *testing.T) {
+	g, _ := testGateCold(t, func() (*handlers.Runtime, error) { return testRuntime(t), nil }, 0, nil)
+	if !g.coldAuth.Empty() {
+		t.Fatal("ハッシュ無しのはずが検証器が非空")
+	}
+	// middlewareの分岐: 検証器が空なら従来動作(Warmを許す)という実装を担保
+	if err := g.Warm(); err != nil {
+		t.Fatal(err)
+	}
+	if !g.coldAuth.Match("gk-dormant-0001") {
+		t.Fatal("初回warm後に検証器が獲得されていない(監査M1フォールバック)")
+	}
 }

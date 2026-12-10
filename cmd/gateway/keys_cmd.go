@@ -47,6 +47,7 @@ import (
 	"github.com/awnumar/memguard"
 
 	"github.com/trork-code/pi-llm-gateway/internal/secrets"
+	"github.com/trork-code/pi-llm-gateway/internal/setup"
 )
 
 // multiFlag は -recipient のように複数回指定できるフラグ。
@@ -207,11 +208,16 @@ func runKeysOp(log *slog.Logger, op string, kf *keyFlags, args []string, stdin i
 	if !changed {
 		return nil
 	}
-	return finishKeysOp(log, sec, secretsFile, kf, stdout)
+	dir, derr := setup.ResolveDir("")
+	if derr != nil {
+		dir = "."
+	}
+	return finishKeysOp(log, sec, secretsFile, setup.Layout(dir), kf, stdout)
 }
 
 // finishKeysOp は変更後のSecretsを再暗号化保存し、必要なら再読み込みを通知する。
-func finishKeysOp(_ *slog.Logger, sec *secrets.Secrets, secretsFile string, kf *keyFlags, stdout io.Writer) error {
+// 監査M1: gatewayキーの構成が変わったので、setup.jsonのハッシュ(検証器)も同期する。
+func finishKeysOp(_ *slog.Logger, sec *secrets.Secrets, secretsFile string, paths setup.Paths, kf *keyFlags, stdout io.Writer) error {
 	recips := sec.IdentityRecipients
 	if len(recips) == 0 {
 		recips = kf.recipients
@@ -223,6 +229,14 @@ func finishKeysOp(_ *slog.Logger, sec *secrets.Secrets, secretsFile string, kf *
 		return err
 	}
 	fmt.Fprintf(stdout, "保存しました: %s\n", secretsFile)
+	// 監査M1: 起動中serverがCOLD認証用に使うハッシュをsetup.jsonへ反映(失敗は非致命)
+	if st, serr := setup.LoadState(paths); serr == nil && st != nil {
+		setup.SyncGatewayKeyHashes(st, sec.AllGatewayKeys())
+		st.UpdatedAt = time.Now().Format(time.RFC3339)
+		if saveErr := setup.SaveState(paths, st); saveErr != nil {
+			fmt.Fprintf(stdout, "note: setup.jsonのハッシュ同期に失敗しました(次回のgateway起動後もCOLD認証は使えません): %v\n", saveErr)
+		}
+	}
 	if kf.reload {
 		keys := sec.AllGatewayKeys()
 		if len(keys) == 0 {

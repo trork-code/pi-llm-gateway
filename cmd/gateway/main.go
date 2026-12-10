@@ -355,7 +355,19 @@ func run(check bool) error {
 	h := handlers.New(rt, log, auditChain) // rt==nil(ドーマントCOLD起動)を許可
 	var gate *dormantGate
 	if dormant {
-		gate = newDormantGate(h, build, log, auditChain, resolveIdleZero(log))
+		// 監査M1: setup.jsonに焼かれたgatewayキーのSHA-256(検証器)を取得する。
+		// 古い環境・手動構成では無い(空)→ gateは従来動作へフォールバックし、
+		// 初回warm後に検証器を獲得する(その旨を警告)。
+		coldHashes := []string(nil)
+		if d, derr := setup.ResolveDir(""); derr == nil {
+			if st, err := setup.LoadState(setup.Layout(d)); err == nil && st != nil {
+				coldHashes = st.GatewayKeyHashes
+			}
+		}
+		gate = newDormantGate(h, build, log, auditChain, resolveIdleZero(log), coldHashes)
+		if gate.coldAuth.Empty() {
+			log.Warn("setup.json に gateway_key_hashes が無いため、ドーマントCOLD時の認証前復号は従来動作(warm→認証)にフォールバックします。`gateway` を1回実行するか `gateway keys add/set -reload` 相当で setup.json を更新すると解消されます(監査M1)")
+		}
 	}
 	r := chi.NewRouter()
 	r.Use(chimw.RequestID)

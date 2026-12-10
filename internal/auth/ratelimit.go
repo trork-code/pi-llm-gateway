@@ -3,6 +3,9 @@
 package auth
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"sort"
@@ -98,4 +101,91 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// HashVerifier はドーマントCOLD用のキー照合器(監査M1)。
+// 復号済み鍵の平文ではなくSHA-256ハッシュの集合だけを保持し、認証済みリクエスト
+// のみを後続(gateのwarm)に通す。定数時間比較は平文版(matchAny)と同一。
+// 空の集合は「誰も通さない」を意味する(ハッシュが入手できない環境のfail-closed)。
+type HashVerifier struct {
+	mu     sync.RWMutex
+	hashes [][32]byte
+}
+
+// NewHashVerifier は平文キー一覧から検証器を構築する(warm後の獲得用)。
+// 呼び出し後に入力を保持しない(内部で即ハッシュ化)。
+func NewHashVerifier(keys []string) *HashVerifier {
+	v := &HashVerifier{}
+	v.Set(keys)
+	return v
+}
+
+// NewHashVerifierFromHashes は既に計算済みのハッシュ(16進64文字)から検証器を
+// 構築する(setup.json由来、監査M1)。入力はそのまま信じて保存する(再ハッシュしない)。
+// 形式不正(長さ・16進)の要素は無視する(fail-closed: 少なくとも1つ有効なら動作)。
+func NewHashVerifierFromHashes(hashes []string) *HashVerifier {
+	v := &HashVerifier{}
+	seen := map[[32]byte]bool{}
+	var hs [][32]byte
+	for _, h := range hashes {
+		if len(h) != 64 {
+			continue // 16進64文字以外は不正(無視)
+		}
+		b, err := hex.DecodeString(h)
+		if err != nil {
+			continue
+		}
+		var hb [32]byte
+		copy(hb[:], b)
+		if !seen[hb] {
+			seen[hb] = true
+			hs = append(hs, hb)
+		}
+	}
+	v.mu.Lock()
+	v.hashes = hs
+	v.mu.Unlock()
+	return v
+}
+
+// Set は検証器のハッシュ集合を差し替える(sync.Onceの初回warm後の獲得・reload後の
+// 再構成に使用)。
+func (v *HashVerifier) Set(keys []string) {
+	seen := map[[32]byte]bool{}
+	var hs [][32]byte
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		h := sha256.Sum256([]byte(k))
+		if !seen[h] {
+			seen[h] = true
+			hs = append(hs, h)
+		}
+	}
+	v.mu.Lock()
+	v.hashes = hs
+	v.mu.Unlock()
+}
+
+// Empty は検証集合が空か(=COLD認証が効いていない状態)。
+func (v *HashVerifier) Empty() bool {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return len(v.hashes) == 0
+}
+
+// Match は提示キーが検証集合に含まれるか(定数時間)。
+func (v *HashVerifier) Match(key string) bool {
+	presented := sha256.Sum256([]byte(key))
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	ok := false
+	for _, h := range v.hashes {
+		// 全要素と必ず比較(タイミング均一化)
+		if subtle.ConstantTimeCompare(presented[:], h[:]) == 1 {
+			ok = true
+		}
+	}
+	return ok
 }

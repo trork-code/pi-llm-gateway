@@ -167,6 +167,8 @@ func runSetupSkipModel(app Options, paths setup.Paths, dir string, prov Provider
 		Providers: cfgProviders, Aliases: configAliases(paths.Config),
 		PiRegistered: piRegistered(paths),
 	}
+	// 監査M1: gatewayキーの検証用ハッシュを非秘匿setup.jsonに焼く(COLD認証に使う)
+	setup.SyncGatewayKeyHashes(st, sec.AllGatewayKeys())
 	if prev, err := setup.LoadState(paths); err == nil && prev != nil {
 		st.CreatedAt = prev.CreatedAt
 		st.Version = prev.Version
@@ -413,6 +415,8 @@ func RunSetup(app Options, stdout io.Writer) (*Summary, error) {
 		DefaultModel: app.Alias,
 		PiRegistered: app.Pi,
 	}
+	// 監査M1: gatewayキーの検証用ハッシュを非秘匿setup.jsonに焼く(COLD認証に使う)
+	setup.SyncGatewayKeyHashes(st, sec.AllGatewayKeys())
 	if prev, err := setup.LoadState(paths); err == nil && prev != nil {
 		st.CreatedAt = prev.CreatedAt
 		st.Version = prev.Version
